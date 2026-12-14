@@ -115,8 +115,9 @@ def load_sandbox():
 
 @contextmanager
 def result_mount(sandbox, path: Path):
+    sudo_mode = "-n" if os.environ.get("GITHUB_ACTIONS") == "true" else "-A"
     subprocess.run([
-        "/usr/bin/sudo", "-A", "/usr/bin/mount", "-t", "tmpfs", "-o",
+        "/usr/bin/sudo", sudo_mode, "/usr/bin/mount", "-t", "tmpfs", "-o",
         f"size={sandbox.MAX_RESULT_BYTES},nr_inodes={sandbox.MAX_RESULT_INODES},"
         "mode=1777,nosuid,nodev,noexec", "tmpfs", str(path),
     ], check=True, timeout=25)
@@ -124,7 +125,7 @@ def result_mount(sandbox, path: Path):
         sandbox.verify_result_mount(path)
         yield
     finally:
-        subprocess.run(["/usr/bin/sudo", "-A", "/usr/bin/umount", str(path)], check=True, timeout=25)
+        subprocess.run(["/usr/bin/sudo", sudo_mode, "/usr/bin/umount", str(path)], check=True, timeout=25)
 
 
 def write_local_manifest(evidence: Path, head: str, tree: str) -> None:

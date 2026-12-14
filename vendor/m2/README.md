@@ -53,3 +53,24 @@ Before any consumer accepts a package, implement and test authenticated
 run/attempt/job/artifact provenance, exact target revalidation, and binding
 of the receipt and outputs to that provenance. The product authority must
 remain inactive. Existing M1 gates and workflows are unchanged.
+
+## Administrative evidence-only transport (candidate)
+
+`.github/workflows/m2-evidence.yml` introduces a non-authorizing dispatch
+from administrative main. The collect job authenticates the live product
+identity, stages the pinned runtime, executes the sandbox, and uploads only
+five bounded evidence files. A separate read-only job consumes the ZIP
+without extracting arbitrary paths and checks the run, attempt, producer job,
+Actions check, artifact metadata, archive digest, manifest, receipt, policy
+and current product identity. A successful result is EVIDENCE_ONLY, not a
+semantic review or an authorization. The fixture tests simulate the external
+GitHub responses, not the receipt or ZIP validation.
+
+This workflow has not run on protected administrative main. Its actual
+GitHub artifact metadata and containment still require a live pilot; the
+admin PR CI alone cannot prove that origin. The original approval workflow,
+IndependentCollector hard stop and disabled controller policy remain intact.
+The previous local execution does not transfer to this workflow. Candidate
+JUnit/logs remain untrusted content, not proof that every requirement passed.
+The source fetch has a shallow/time bound and a prechecked tree inventory,
+not a proven aggregate transport quota. No approval credentials are used.

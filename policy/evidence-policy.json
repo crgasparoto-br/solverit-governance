@@ -1,12 +1,13 @@
 {
   "schema_version": 1,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "repository": "crgasparoto-br/solverskills",
   "base_ref": "main",
   "issue_reference_pattern": "(?:refs?|references?|close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#([0-9]+)",
   "required_checks": [],
   "candidate_commands": [
-    "python3 -m unittest discover -s tests -v"
+    "python -m pytest -vv --basetemp=/work/pytest --junitxml=/result/pytest-exact-head.xml tests/test_main_native_session_route.py tests/test_session_review_runner.py tests/test_verify_independent_pr_audit.py tests/test_native_audit_workflows.py tests/test_session_review_workflows.py tests/test_versioning.py entregar-issue/tests/test_validate_native_actions_evidence.py tests/test_main_evidence_isolation.py tests/test_session_review_parity_dispatch.py auditar-issue/tests/test_controller_audit_result.py tests/test_catalog_governance.py::test_catalog_is_valid_and_matches_skill_metadata tests/test_catalog_governance.py::test_documentation_references_are_current tests/test_catalog_governance.py::test_shared_files_are_byte_identical_to_canonical tests/test_catalog_governance.py::test_shared_file_drift_is_detected tests/test_context_budget.py::test_shipped_context_budget_is_valid tests/test_context_budget.py::test_shipped_allowance_blocks_growth -o 'python_files=test_validate_native_actions_evidence.py test_issue_acceptance_criteria_reconciliation.py test_publish_actions_handoff.py' -o 'norecursedirs=*' entregar-issue/tests",
+    "python -m pytest -vv --basetemp=/work/pytest --junitxml=/result/pytest-exact-head.xml tests/test_main_native_session_route.py tests/test_session_review_runner.py tests/test_verify_independent_pr_audit.py tests/test_native_audit_workflows.py tests/test_session_review_workflows.py tests/test_versioning.py entregar-issue/tests/test_validate_native_actions_evidence.py tests/test_main_evidence_isolation.py tests/test_session_review_parity_dispatch.py auditar-issue/tests/test_controller_audit_result.py tests/test_catalog_governance.py::test_catalog_is_valid_and_matches_skill_metadata tests/test_catalog_governance.py::test_documentation_references_are_current tests/test_catalog_governance.py::test_shared_files_are_byte_identical_to_canonical tests/test_catalog_governance.py::test_shared_file_drift_is_detected tests/test_context_budget.py::test_shipped_context_budget_is_valid tests/test_context_budget.py::test_shipped_allowance_blocks_growth -o 'python_files=test_validate_native_actions_evidence.py test_issue_acceptance_criteria_reconciliation.py test_publish_actions_handoff.py' -o 'norecursedirs=*' entregar-issue/tests tests/test_external_homologation.py tests/test_external_homologation_documentation.py"
   ],
   "max_changed_files": 2500,
   "max_source_bytes": 33554432,

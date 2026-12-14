@@ -1,0 +1,122 @@
+name: M2 evidence only
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: "Exact open Solverskills PR; evidence only, no approval"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: solverit-m2-evidence
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: M2 collect evidence
+    if: github.repository == 'crgasparoto-br/solverit-governance' && github.ref == 'refs/heads/main' && github.actor_id == '255721831'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      PULL_NUMBER: ${{ inputs.pull_number }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Checkout administrative collector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Authenticate exact product target
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m src.m2_transport target --target-file "$RUNNER_TEMP/m2-target.json"
+      - name: Stage immutable runtime and locked wheels
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 docker.io/library/python@sha256:3c3ba8ad4c85eb63b7568f806434f14e33370056985da7fdf2673621cb1d7e93
+          python -m src.m2_wheelhouse --wheelhouse "$RUNNER_TEMP/m2-wheels"
+      - name: Checkout product material as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: crgasparoto-br/solverskills
+          ref: ${{ steps.target.outputs.head }}
+          path: m2-material
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+      - name: Run exact material in the isolated sandbox
+        env:
+          MATERIAL_HEAD: ${{ steps.target.outputs.head }}
+          MATERIAL_TREE: ${{ steps.target.outputs.tree }}
+          GH_TOKEN: ""
+          GITHUB_TOKEN: ""
+        run: |
+          set -euo pipefail
+          python -m src.m2_sandbox --source "$GITHUB_WORKSPACE/m2-material" \
+            --head "$MATERIAL_HEAD" --tree "$MATERIAL_TREE" \
+            --wheelhouse "$RUNNER_TEMP/m2-wheels" --evidence "$RUNNER_TEMP/m2-evidence"
+      - name: Revalidate target and seal bounded evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -m src.m2_transport seal --target-file "$RUNNER_TEMP/m2-target.json" \
+            --evidence "$RUNNER_TEMP/m2-evidence"
+      - name: Upload evidence only
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: m2-evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.pull_number }}
+          path: |
+            ${{ runner.temp }}/m2-evidence/pytest-exact-head.xml
+            ${{ runner.temp }}/m2-evidence/pytest-exact-head.log
+            ${{ runner.temp }}/m2-evidence/main-test-containment.json
+            ${{ runner.temp }}/m2-evidence/local-material.json
+            ${{ runner.temp }}/m2-evidence/administrative-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    name: M2 verify evidence only
+    needs: collect
+    if: needs.collect.result == 'success' && github.repository == 'crgasparoto-br/solverit-governance' && github.ref == 'refs/heads/main' && github.actor_id == '255721831'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    env:
+      PULL_NUMBER: ${{ inputs.pull_number }}
+      ARTIFACT_ID: ${{ needs.collect.outputs.artifact_id }}
+    steps:
+      - name: Checkout administrative verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Download exact ZIP without extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          ulimit -f 65536
+          timeout 90s gh api --method GET "repos/crgasparoto-br/solverit-governance/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/m2.zip"
+      - name: Authenticate origin, bytes and live target without approving
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -m src.m2_transport verify --archive "$RUNNER_TEMP/m2.zip" --artifact-id "$ARTIFACT_ID"
