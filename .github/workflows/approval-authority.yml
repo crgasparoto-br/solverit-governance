@@ -1,0 +1,250 @@
+name: Reconcile SolverIT independent approval
+
+on:
+  workflow_dispatch:
+    inputs:
+      m4_mode:
+        description: "Administrative operation; integrate is never scheduled"
+        type: choice
+        options: [preflight, record, reconcile, integrate, recover, scan]
+        default: preflight
+      pull_number:
+        description: "Exact product PR; 0 only for scan or preflight"
+        default: "0"
+        type: string
+      evidence_run:
+        description: "Completed M2 run for record/integrate"
+        default: "0"
+        type: string
+      evidence_attempt:
+        description: "Exact M2 attempt for record/integrate"
+        default: "0"
+        type: string
+      artifact_id:
+        description: "Exact M2 artifact for record/integrate"
+        default: "0"
+        type: string
+      review_comment_id:
+        description: "Exact operator review for record/integrate"
+        default: "0"
+        type: string
+      controller_update_pr_number:
+        description: "Administrative PR number; 0 for product runtime"
+        default: "0"
+        type: string
+      authorize_controller_update:
+        description: "Explicitly authorize the exact reviewed controller update"
+        default: false
+        type: boolean
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solverit-approval-reconciliation
+  cancel-in-progress: false
+
+env:
+  M4_MODE: ${{ github.event_name == 'schedule' && 'scan' || inputs.m4_mode }}
+  PULL_NUMBER: ${{ inputs.pull_number || '0' }}
+  M2_RUN: ${{ inputs.evidence_run || '0' }}
+  M2_ATTEMPT: ${{ inputs.evidence_attempt || '0' }}
+  ARTIFACT_ID: ${{ inputs.artifact_id || '0' }}
+  REVIEW_COMMENT_ID: ${{ inputs.review_comment_id || '0' }}
+
+jobs:
+  reject-unauthorized-dispatch:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref != 'refs/heads/main' || github.actor_id != '255721831')
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - run: exit 1
+
+  runtime-preflight:
+    if: >-
+      github.repository == 'crgasparoto-br/solverit-governance' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '255721831' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.controller_update_pr_number == '0'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      active: ${{ steps.activation.outputs.active }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Inspect versioned activation before secrets
+        id: activation
+        env:
+          APP_ID: ${{ vars.APP_ID }}
+          LEDGER_APP_ID: ${{ vars.LEDGER_APP_ID }}
+          AUTHORITY_ENABLED: ${{ vars.AUTHORITY_ENABLED }}
+          M4_RUNTIME_ENABLED: ${{ vars.M4_RUNTIME_ENABLED }}
+        run: python -m src.m4_runtime preflight
+
+  reconcile:
+    needs: runtime-preflight
+    if: needs.runtime-preflight.outputs.active == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: approval-authority
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Repeat activation gate in protected environment
+        id: activation
+        env:
+          APP_ID: ${{ vars.APP_ID }}
+          LEDGER_APP_ID: ${{ vars.LEDGER_APP_ID }}
+          AUTHORITY_ENABLED: ${{ vars.AUTHORITY_ENABLED }}
+          M4_RUNTIME_ENABLED: ${{ vars.M4_RUNTIME_ENABLED }}
+        run: python -m src.m4_runtime preflight
+      - name: Mint product read token
+        if: steps.activation.outputs.active == 'true'
+        id: product-read
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: crgasparoto-br
+          repositories: solverskills
+          permission-administration: read
+          permission-checks: read
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+      - name: Mint administrative ledger token
+        if: steps.activation.outputs.active == 'true'
+        id: ledger
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42
+        with:
+          app-id: ${{ vars.LEDGER_APP_ID }}
+          private-key: ${{ secrets.LEDGER_APP_PRIVATE_KEY }}
+          owner: crgasparoto-br
+          repositories: solverit-governance
+          permission-administration: read
+          permission-contents: write
+      - name: Mint exact check effect token
+        if: steps.activation.outputs.active == 'true' && github.event_name == 'workflow_dispatch' && inputs.m4_mode == 'integrate'
+        id: product-check
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: crgasparoto-br
+          repositories: solverskills
+          permission-checks: write
+      - name: Mint explicit integration effect token
+        if: steps.activation.outputs.active == 'true' && github.event_name == 'workflow_dispatch' && inputs.m4_mode == 'integrate'
+        id: product-merge
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: crgasparoto-br
+          repositories: solverskills
+          permission-contents: write
+      - name: Execute one bounded administrative operation
+        if: steps.activation.outputs.active == 'true'
+        env:
+          APP_ID: ${{ vars.APP_ID }}
+          LEDGER_APP_ID: ${{ vars.LEDGER_APP_ID }}
+          AUTHORITY_ENABLED: ${{ vars.AUTHORITY_ENABLED }}
+          M4_RUNTIME_ENABLED: ${{ vars.M4_RUNTIME_ENABLED }}
+          ADMIN_READ_TOKEN: ${{ github.token }}
+          PRODUCT_READ_TOKEN: ${{ steps.product-read.outputs.token }}
+          PRODUCT_INSTALLATION_ID: ${{ steps.product-read.outputs.installation-id }}
+          LEDGER_TOKEN: ${{ steps.ledger.outputs.token }}
+          LEDGER_INSTALLATION_ID: ${{ steps.ledger.outputs.installation-id }}
+          PRODUCT_CHECK_TOKEN: ${{ steps.product-check.outputs.token }}
+          CHECK_INSTALLATION_ID: ${{ steps.product-check.outputs.installation-id }}
+          PRODUCT_MERGE_TOKEN: ${{ steps.product-merge.outputs.token }}
+          MERGE_INSTALLATION_ID: ${{ steps.product-merge.outputs.installation-id }}
+          LEDGER_SIGNING_KEY: ${{ secrets.LEDGER_SIGNING_KEY }}
+        run: python -m src.m4_runtime run
+
+  authorize-controller-update:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '255721831' &&
+      inputs.controller_update_pr_number != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: approval-authority
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout immutable workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check administrative update activation
+        env:
+          APP_ID: ${{ vars.APP_ID }}
+          AUTHORIZE_CONTROLLER_UPDATE: ${{ inputs.authorize_controller_update }}
+          CONTROLLER_UPDATE_PR_NUMBER: ${{ inputs.controller_update_pr_number }}
+          CONTROLLER_UPDATES_ENABLED: ${{ vars.CONTROLLER_UPDATES_ENABLED }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: >-
+          python src/controller.py --update-preflight
+          --controller-update-pr-number "$CONTROLLER_UPDATE_PR_NUMBER"
+      - name: Mint short-lived administrative-repository App token
+        id: update-app-token
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: crgasparoto-br
+          repositories: solverit-governance
+          permission-checks: write
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+      - name: Authorize exact controller update from trusted base only
+        env:
+          AUTHORIZE_CONTROLLER_UPDATE: ${{ inputs.authorize_controller_update }}
+          APP_ID: ${{ vars.APP_ID }}
+          APP_INSTALLATION_TOKEN: ${{ steps.update-app-token.outputs.token }}
+          CONTROLLER_UPDATES_ENABLED: ${{ vars.CONTROLLER_UPDATES_ENABLED }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CONTROLLER_UPDATE_PR_NUMBER: ${{ inputs.controller_update_pr_number }}
+        run: >-
+          python src/controller.py
+          --authorize-controller-update
+          --controller-update-pr-number "$CONTROLLER_UPDATE_PR_NUMBER"

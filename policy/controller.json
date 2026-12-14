@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "version": "0.1.0",
+  "enabled": false,
+  "repository": "crgasparoto-br/solverskills",
+  "base_ref": "main",
+  "check_name": "SolverIT Independent Approval (exact SHA)",
+  "app_id": null,
+  "operator_policy_path": "policy/session-review-policy.json",
+  "operator_policy_sha256": "0cb91d889b63b7164f60b3e1dfdfb6116f27a3ff26d6b274a59e9dddeb6e73db",
+  "evidence_policy_path": "policy/evidence-policy.json",
+  "evidence_policy_sha256": "d557019fc9bb9a5aafc39d0e031a6f367d56fe75e036c8915ab5eaad037948fd",
+  "reconciliation": {
+    "schedule": "17 */6 * * *",
+    "maximum_open_pull_requests": 20,
+    "manual_reconciliation_required_before_integration": true
+  },
+  "assurance": "operator-attested-session-review",
+  "acknowledgement": "separate-context-declared-not-cryptographically-proven"
+}
