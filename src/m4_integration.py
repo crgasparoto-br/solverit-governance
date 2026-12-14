@@ -15,7 +15,7 @@ from .controller import (
     Blocked, CHECK_NAME, check_origin_matches, ensure_pending_check, finish_check,
     strict_json,
 )
-from .decision_ledger import DIGEST, SHA
+from .decision_ledger import DIGEST, SHA, UNRESOLVED
 from .m2_transport import ADMIN, ROOT, Context, admin_policy, positive, require, target
 from .m3_review import collect_input, operator_policy, verify_live
 from .m4_record import decision_for, event
@@ -198,9 +198,11 @@ def reconcile_sent(api, ledger, pull, *, response_sha=None):
     try:
         _head, states, _ = ledger.read()
         attempt = (states.get(pull) or {}).get("integration") or {}
-        if attempt.get("state") != "reserved":
+        if attempt.get("state") not in UNRESOLVED:
             return outcome("NO_UNRESOLVED_ATTEMPT", pull)
         reservation = attempt["reservation"]
+        if attempt["state"] != "sending":
+            return outcome("MERGE_OUTCOME_UNKNOWN", pull, reservation=reservation["operation"])
         prefix = "/repos/" + REPO
         pr = api.request(f"{prefix}/pulls/{pull}")
         if pr.get("merged") is not True:
@@ -224,7 +226,10 @@ def reconcile_sent(api, ledger, pull, *, response_sha=None):
                 and isinstance(commit.get("message"), str) and marker in commit["message"].splitlines(),
                 "merge result does not match exact reserved material")
         head = settle(ledger, reservation, "merge_confirmed", merge_sha=merged_sha)
-        return outcome("MERGE_CONFIRMED", pull, merge_sha=merged_sha, ledger_head=head)
+        final = ledger.read()[1][pull]["integration"]
+        state = ("MERGE_CONFIRMED_WITH_PENDING_INVALIDATION" if final.get("invalidation")
+                 else "MERGE_CONFIRMED")
+        return outcome(state, pull, merge_sha=merged_sha, ledger_head=head)
     except OPERATION_ERRORS:
         return outcome("MERGE_OUTCOME_UNKNOWN", pull, reason="readback_or_settlement_unconfirmed")
 
@@ -244,7 +249,7 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
     pull = positive(context.pull_number)
     comment_id = positive(comment_id)
     head, states, _ = ledger.read()
-    require(not any((state.get("integration") or {}).get("state") == "reserved"
+    require(not any((state.get("integration") or {}).get("state") in UNRESOLVED
                     for state in states.values()), "an integration outcome remains unresolved")
     observed = reconcile_current(product_api, ledger, context, artifact_id, raw)
     require(observed["state"] == "CURRENT_OBSERVED" and observed["watermark"] == comment_id,
@@ -292,7 +297,7 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
         require(protection_readback(rules_api, policy) == required, "protection changed before send")
         verify_checks(product_api, identity, required, own_check=check.check_id)
         live_base(product_api, identity)
-        reserved_state(ledger, pull, reservation)
+        fence_head = reserved_state(ledger, pull, reservation)
     except OPERATION_ERRORS:
         check_withheld = check is None
         if check is not None:
@@ -308,8 +313,31 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
             return outcome("BLOCKED_UNKNOWN", pull, reason="aborted_before_send_settlement_unconfirmed")
         return outcome("BLOCKED_BEFORE_SEND" if check_withheld else "BLOCKED_UNKNOWN", pull,
                        reason="pre_send_revalidation_failed")
-    # The only send site. HEAD is an API precondition; base/preview are
-    # rechecked, but the API is not a cross-system transaction with the ledger.
+    # The send transition is a distinct signed, compare-and-append operation.
+    # It arbitrates a competing observe/revoke before any external request.
+    # A failed or uncertain acknowledgement never permits this process to send.
+    send_event = event("send_started", pull, comment_id,
+                       reservation_operation=reservation["operation"])
+    try:
+        ledger.append(send_event, require_new=True, expected_head=fence_head)
+    except OPERATION_ERRORS:
+        try:
+            finish_check(check_api, check, repository=REPO, app_id=app_id, conclusion="failure",
+                         receipt={**receipt, "disposition": "SEND_FENCE_UNCONFIRMED"}, details_url=details)
+        except OPERATION_ERRORS:
+            return outcome("BLOCKED_UNKNOWN", pull, reason="send_fence_and_check_unconfirmed")
+        try:
+            _head, current, _ops = ledger.read()
+            attempt = current[pull]["integration"]
+            if attempt["state"] == "reserved" and attempt["reservation"] == reservation:
+                settle(ledger, reservation, "aborted_before_send")
+                return outcome("BLOCKED_BEFORE_SEND", pull, reason="send_fence_not_acquired")
+        except OPERATION_ERRORS:
+            pass
+        return outcome("BLOCKED_UNKNOWN", pull, reason="send_fence_outcome_unconfirmed")
+    # The only send site. The durable start orders known ledger events, not
+    # GitHub-side comments or configuration changes after this point. Such a
+    # change can still race the external request; never claim atomic revocation.
     response_sha = None
     try:
         response = merge_api.request(f"/repos/{REPO}/pulls/{pull}/merge", method="PUT",

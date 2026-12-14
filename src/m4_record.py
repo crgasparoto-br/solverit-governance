@@ -10,6 +10,7 @@ import subprocess
 from typing import Any
 
 from .controller import Blocked, canonical
+from .decision_ledger import UNRESOLVED
 from .m2_transport import Context, admin_policy, positive, require
 from .m3_review import PREFIX, collect_input, load_pinned, operator_policy, verify_live
 from .signed_ledger import SignedGitDecisionLedger
@@ -113,6 +114,8 @@ def record_current(product_api, ledger: SignedGitDecisionLedger, context: Contex
     evidence_policy, _ = admin_policy()
     policy, policy_sha = operator_policy()
     pull = context.pull_number
+    require((read_state(ledger, pull).get("integration") or {}).get("state") not in UNRESOLVED,
+            "unresolved integration must be reconciled before recording a decision")
     selected, review_sha = observe_current(product_api, ledger, evidence_policy["repository"], pull, policy)
     require(selected["id"] == comment_id, "explicit review is not the latest observed review")
     try:

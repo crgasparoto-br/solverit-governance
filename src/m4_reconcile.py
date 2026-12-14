@@ -8,6 +8,7 @@ from .m2_transport import Context, admin_policy, positive, require
 from .m3_review import collect_input, operator_policy, verify_live
 from .m4_record import ObservationBlocked, decision_for, observe_current, revoke_known
 from .signed_ledger import SignedGitDecisionLedger
+from .decision_ledger import UNRESOLVED
 
 LOGGER = logging.getLogger(__name__)
 OPERATION_ERRORS = (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError)
@@ -57,6 +58,11 @@ def reconcile_current(product_api, ledger: SignedGitDecisionLedger, context: Con
         LOGGER.warning("Ledger read unavailable: %s", type(exc).__name__)
         return result("BLOCKED_UNKNOWN", pull, reason="ledger_read_unavailable")
     watermark = state["watermark"]
+    if (state.get("integration") or {}).get("state") in UNRESOLVED:
+        # A consumed review is not an invalid review merely because a send is
+        # unresolved. Reconcile the integration result before generic review work.
+        return result("INTEGRATION_UNRESOLVED", pull, head=_head, watermark=watermark,
+                      reason="integration_requires_readback")
     try:
         evidence_policy, _ = admin_policy()
         policy, operator_sha = operator_policy()

@@ -2,6 +2,7 @@ import copy
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 from src.controller import Blocked, CHECK_NAME
 from src.m4_integration import (
@@ -30,6 +31,7 @@ class IntegrationApi:
         self.check_writes = 0
         self.merge_mode = "success"
         self.after_success_check = None
+        self.on_merge_send = None
         self.merged = False
         self.merge_sha = "9" * 40
         self.merge_message = None
@@ -92,6 +94,8 @@ class IntegrationApi:
             return copy.deepcopy(row)
         if path == f"{self.prefix}/pulls/22/merge" and method == "PUT":
             self.merge_sends += 1
+            if self.on_merge_send:
+                self.on_merge_send()
             assert data["sha"] == self.identity["head_sha"] and data["merge_method"] == "merge"
             self.merge_message = data["commit_message"]
             if self.merge_mode == "unknown_no_effect":
@@ -150,7 +154,7 @@ class IntegrationTests(unittest.TestCase):
     def test_unknown_merge_never_retries_even_in_new_invocation(self):
         self.api.merge_mode = "unknown_no_effect"
         self.assertEqual(self.execute()["state"], "MERGE_OUTCOME_UNKNOWN")
-        self.assertEqual(self.state()["integration"]["state"], "reserved")
+        self.assertEqual(self.state()["integration"]["state"], "sending")
         self.assertEqual(reconcile_sent(self.api, self.ledger, 22)["state"], "MERGE_OUTCOME_UNKNOWN")
         with self.assertRaisesRegex(ValueError, "unresolved"):
             self.execute()
@@ -159,7 +163,7 @@ class IntegrationTests(unittest.TestCase):
     def test_wrong_result_tree_keeps_reservation_unresolved(self):
         self.api.merge_mode = "wrong_tree"
         self.assertEqual(self.execute()["state"], "MERGE_OUTCOME_UNKNOWN")
-        self.assertEqual(self.state()["integration"]["state"], "reserved")
+        self.assertEqual(self.state()["integration"]["state"], "sending")
 
     def test_lost_reservation_ack_never_sends_check_or_merge(self):
         self.base.git.uncertain = True
@@ -224,6 +228,59 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.api.merge_sends, 0)
         self.assertEqual(self.state()["integration"]["state"], "aborted_before_send")
         self.assertEqual(self.api.checks[-1]["conclusion"], "failure")
+
+    def test_revocation_or_supersession_wins_before_send_fence(self):
+        for kind in ("revoke", "observe"):
+            with self.subTest(kind=kind):
+                # Each scenario uses an independent signed ledger/REST fixture.
+                base = fixtures.M4ReconciliationTests(
+                    "test_current_decision_is_revalidated_without_writing_a_new_one")
+                base.setUp()
+                self.addCleanup(base.doCleanups)
+                f = base.fixture
+                api = IntegrationApi(f.api, f.identity)
+                ledger = base.ledger
+                append = ledger.append
+
+                def interleave(row, **kwargs):
+                    if row["kind"] == "send_started":
+                        if kind == "revoke":
+                            append(event("revoke", 22, 50))
+                        else:
+                            append(event("observe", 22, 51, review_sha256="7" * 64))
+                    return append(row, **kwargs)
+
+                with patch.object(ledger, "append", side_effect=interleave):
+                    result = execute_candidate(api, api, api, api, ledger, api.policy(),
+                                               f.context, 40, f.raw, 50)
+                self.assertEqual(result["state"], "BLOCKED_BEFORE_SEND")
+                self.assertEqual(api.merge_sends, 0)
+                self.assertEqual(api.checks[-1]["conclusion"], "failure")
+                state = ledger.read()[1][22]
+                self.assertEqual(state["status"], "revoked" if kind == "revoke" else "observed")
+
+    def test_late_revocation_is_durable_and_reported_not_hidden_as_success(self):
+        def invalidate():
+            self.ledger.append(event("revoke", 22, 50))
+            self.assertEqual(self.state()["status"], "invalidation_pending")
+        self.api.on_merge_send = invalidate
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(self.api.merge_sends, 1)
+        self.assertEqual(self.state()["status"], "revoked")
+        self.assertEqual(self.state()["integration"]["invalidation"]["kind"], "revoke")
+
+    def test_uncertain_send_fence_never_sends_and_remains_unresolved(self):
+        append = self.ledger.append
+
+        def lose_fence(row, **kwargs):
+            if row["kind"] == "send_started":
+                self.base.git.uncertain = True
+            return append(row, **kwargs)
+
+        with patch.object(self.ledger, "append", side_effect=lose_fence):
+            self.assertEqual(self.execute()["state"], "BLOCKED_UNKNOWN")
+        self.assertEqual(self.api.merge_sends, 0)
+        self.assertEqual(self.state()["integration"]["state"], "sending")
 
     def test_inactive_default_never_calls_external_api(self):
         self.policy = load_integration()

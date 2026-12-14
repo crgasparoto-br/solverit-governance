@@ -17,6 +17,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 OPERATION = re.compile(r"[0-9a-f]{32}\Z")
 MAX_EVENTS = 10000
 MAX_EVENT_BYTES = 4096
+UNRESOLVED = frozenset({"reserved", "sending"})
 
 
 def _require(condition: bool, message: str) -> None:
@@ -45,6 +46,7 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
     integration_fields = {
         "reserve": {"decision_operation", "attempt_nonce", "identity_sha256", "base_sha",
                     "head_sha", "tree_sha", "merge_preview_sha", "executor_actor_id"},
+        "send_started": {"reservation_operation"},
         "merge_confirmed": {"reservation_operation", "merge_sha"},
         "aborted_before_send": {"reservation_operation"},
     }
@@ -66,6 +68,9 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         return
     _require(all(_digest(event[name]) for name in fields), "invalid event digest")
     _require(comment >= current["watermark"], "review watermark cannot decrease")
+    attempt = current.get("integration") or {}
+    _require(kind != "decision" or attempt.get("state") not in UNRESOLVED,
+             "a new decision cannot replace an unresolved integration")
     if kind == "decision":
         if version == 2:
             _require(current["watermark"] == comment and current["status"] == "observed"
@@ -86,6 +91,11 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         current["decision"] = None
         current["status"] = "revoked"
     current["watermark"] = comment
+    if attempt.get("state") == "sending" and kind in {"observe", "revoke"}:
+        # The send fence already won. Keep the new observation durably, but
+        # do not claim it canceled an external request that may be in flight.
+        attempt["invalidation"] = event.copy()
+        current["status"] = "invalidation_pending"
 
 
 def apply_integration_event(state, current, event):
@@ -98,7 +108,7 @@ def apply_integration_event(state, current, event):
                          for k in ("decision_operation", "attempt_nonce"))
                  and type(event["executor_actor_id"]) is int and event["executor_actor_id"] > 0,
                  "invalid integration reservation")
-        _require(not any((item.get("integration") or {}).get("state") == "reserved"
+        _require(not any((item.get("integration") or {}).get("state") in UNRESOLVED
                          for item in state.values()), "an integration outcome remains unresolved")
         decision = current.get("decision") or {}
         _require(current["status"] == "decided" and current["watermark"] == event["comment_id"]
@@ -112,14 +122,29 @@ def apply_integration_event(state, current, event):
         return
     attempt = current.get("integration") or {}
     reservation = attempt.get("reservation") or {}
-    _require(attempt.get("state") == "reserved"
+    _require(attempt.get("state") in UNRESOLVED
              and event["comment_id"] == reservation.get("comment_id")
              and event["reservation_operation"] == reservation.get("operation"),
              "integration resolution does not match an unresolved reservation")
+    if kind == "send_started":
+        _require(attempt["state"] == "reserved"
+                 and current["status"] == "consumed"
+                 and current["watermark"] == reservation["comment_id"],
+                 "send fence lost to a revocation or superseding observation")
+        attempt["state"] = "sending"
+        attempt["send_started"] = event.copy()
+        return
     if kind == "merge_confirmed":
-        _require(_sha(event["merge_sha"]), "invalid confirmed merge SHA")
+        _require(attempt["state"] == "sending" and _sha(event["merge_sha"]),
+                 "merge result requires an authenticated send fence")
+    else:
+        _require(attempt["state"] == "reserved", "cannot abort an uncertain send")
     attempt["state"] = kind
     attempt["resolution"] = event.copy()
+    if current["status"] == "invalidation_pending":
+        # Resolution is historical, not resurrection of the consumed decision.
+        current["status"] = "revoked"
+        current["decision"] = None
 
 
 class GitDecisionLedger:
