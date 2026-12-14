@@ -1,0 +1,75 @@
+name: A003 discriminating controls (diagnostic only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'pilot/a003_discriminating_controls.py'
+      - '.github/workflows/a003-diagnostic.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a003-diagnostic-pr22
+  cancel-in-progress: false
+
+jobs:
+  discriminate:
+    name: A003 non-authorizing mutation pilot
+    if: >-
+      github.repository == 'crgasparoto-br/solverit-governance' &&
+      github.event.pull_request.head.repo.full_name == 'crgasparoto-br/solverit-governance' &&
+      github.head_ref == 'pilot/a003-pr22-discriminating-controls' &&
+      github.event.pull_request.base.sha == '9862d2509cdb3496882b80c4578a1b1b1782f9cb'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact diagnostic harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pilot-src
+          persist-credentials: false
+          submodules: false
+      - name: Checkout installed trusted administrative sandbox
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9862d2509cdb3496882b80c4578a1b1b1782f9cb
+          path: trusted
+          persist-credentials: false
+          submodules: false
+      - name: Checkout exact product material
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: crgasparoto-br/solverskills
+          ref: c6c8e63b0df72c94d2a070d05c297ede7ec0c7e3
+          path: material
+          persist-credentials: false
+          submodules: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Stage immutable runtime and hash-locked wheels
+        working-directory: trusted
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 docker.io/library/python@sha256:3c3ba8ad4c85eb63b7568f806434f14e33370056985da7fdf2673621cb1d7e93
+          python -m src.m2_wheelhouse --wheelhouse "$RUNNER_TEMP/a003-wheels"
+      - name: Execute exact and independently bounded local variants
+        env:
+          GH_TOKEN: ""
+          GITHUB_TOKEN: ""
+        run: |
+          set -euo pipefail
+          python "$GITHUB_WORKSPACE/pilot-src/pilot/a003_discriminating_controls.py" \
+            --trusted "$GITHUB_WORKSPACE/trusted" --source "$GITHUB_WORKSPACE/material" \
+            --wheels "$RUNNER_TEMP/a003-wheels" --output "$RUNNER_TEMP/a003-evidence"
+      - name: Preserve raw diagnostic evidence even if inconclusive
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: a003-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/a003-evidence/
+          if-no-files-found: error
+          retention-days: 7
