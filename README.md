@@ -44,6 +44,22 @@ If the GitHub API is unavailable, an already visible check may remain green
 and cannot necessarily be revoked. Keep the product ruleset unchanged and
 do not use this prototype as an integration authority.
 
+An inactive M4 ledger component, `src/decision_ledger.py`, models an append-only
+history on an administrative Git ref. It is not connected to M3, the approval
+controller, a workflow or an integration executor; M4a is therefore incomplete.
+Its tests use an in-memory Git API fixture, not GitHub or independent runners.
+The component requires a separately pinned genesis, authenticated GitHub
+access and an existing protected ref with exclusive trusted writers and no
+deletion or force updates. These protections are not configured or verified
+here. A ref reset to an older valid ancestor is indistinguishable from an old
+read without an independent monotonic anchor; exclusive ref protection and
+authenticated read consistency are prerequisites, not properties of the
+component. Review events deleted before observation cannot be reconstructed.
+Only digests and identifiers belong in the ledger because this repository is
+public. Do not configure or use it for approval until the end-to-end authority,
+reconciliation and integration barriers have been independently reviewed and
+the separately authorized GitHub pilot has established their limits.
+
 ## Controller updates
 
 The workflow has a separate `workflow_dispatch` path for an administrative
