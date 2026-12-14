@@ -1,6 +1,7 @@
 import copy
 import json
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -10,7 +11,8 @@ from src.m4_integration import (
     REPO, TECHNICAL, execute_candidate, load_integration, reconcile_sent, rule_digest,
 )
 from src.m3_review import PREFIX, collect_input, operator_policy, prepare_provenance, verify_live
-from src.m4_backend import load_backend, open_candidate_service
+from src.m4_backend import CapacityBlocked, load_backend, open_candidate_service
+from src.m4_capacity import PRODUCT_RECOVERY, LEDGER_RECOVERY
 from src.m4_record import event, record_current
 from src.m4_reconcile import reconcile_current
 from src.m4_runtime import dispatch
@@ -563,10 +565,12 @@ class RecoveredIntegrationTests(unittest.TestCase):
                       public_key_der_hex=base.der.hex(), public_key_sha256=base.pin,
                       writer_app_id=111, writer_installation_id=222, writer_ruleset_id=333)
 
-        def service(product_limit=None):
+        def service(product_limit=None, ledger_limit=None):
             candidate = copy.deepcopy(config)
             if product_limit is not None:
                 candidate["limits"]["product_requests"] = product_limit
+            if ledger_limit is not None:
+                candidate["limits"]["ledger_requests"] = ledger_limit
             return open_candidate_service(fixtures.PagedProduct(api), base.git,
                                           candidate, private_key=base.private)
 
@@ -620,17 +624,21 @@ class RecoveredIntegrationTests(unittest.TestCase):
                 self.assertEqual(api.merge_sends, 1)
                 self.assertEqual(base.ledger.read()[1][22]["status"], "consumed")
                 usage["integrate"] = config["limits"]["product_requests"] - reader.budget.remaining
-                self.assertGreater(reader.budget.remaining, 0)
-                self.assertGreater(writer.api.budget.remaining, 0)
+                self.assertGreaterEqual(reader.budget.remaining, PRODUCT_RECOVERY)
+                self.assertGreaterEqual(writer.api.budget.remaining, LEDGER_RECOVERY)
                 print(f"RECOVERED_M4_BUDGET commits={commits} files={changed} product={usage} "
                       f"ledger_integrate_used={config['limits']['ledger_requests'] - writer.api.budget.remaining}")
 
     def test_recovered_budget_exhaustion_after_observation_revokes_without_reuse(self):
         base, f, api, service, _ = self.delivery()
-        reader, writer = service(50)
+        reader, writer = service()
+        def exhaust_after_observation(path):
+            if reader.recovered_admitted and path == f"{f.api.product}/pulls/22":
+                reader.budget.remaining = reader.budget.reserve_requests
+        reader.api.on_request = exhaust_after_observation
         with self.assertRaisesRegex(Blocked, "decision recording blocked"):
             record_current(reader, writer, f.context, 40, f.raw, 50)
-        self.assertEqual(reader.budget.remaining, 0)
+        self.assertEqual(reader.budget.remaining, PRODUCT_RECOVERY)
         self.assertEqual(base.ledger.read()[1][22]["status"], "revoked")
         reader, writer = service()
         with self.assertRaises(ValueError):
@@ -641,10 +649,14 @@ class RecoveredIntegrationTests(unittest.TestCase):
     def test_recovered_reconciliation_budget_exhaustion_revokes_current_decision(self):
         base, f, api, service, _ = self.delivery()
         self.record(f, service)
-        reader, writer = service(50)
+        reader, writer = service()
+        def exhaust_after_admission(path):
+            if reader.recovered_admitted and path == f"{f.api.product}/pulls/22":
+                reader.budget.remaining = reader.budget.reserve_requests
+        reader.api.on_request = exhaust_after_admission
         outcome = reconcile_current(reader, writer, f.context, 40, f.raw)
         self.assertEqual(outcome["state"], "REVOKED")
-        self.assertEqual(reader.budget.remaining, 0)
+        self.assertEqual(reader.budget.remaining, PRODUCT_RECOVERY)
         self.assertEqual(base.ledger.read()[1][22]["status"], "revoked")
         reader, writer = service()
         outcome = reconcile_current(reader, writer, f.context, 40, f.raw)
@@ -654,11 +666,12 @@ class RecoveredIntegrationTests(unittest.TestCase):
     def test_recovered_integration_budget_exhaustion_withholds_send_and_consumes_reservation(self):
         base, f, api, service, _ = self.delivery()
         self.record(f, service)
-        reader, writer = service(500)
+        reader, writer = service()
+        api.after_success_check = lambda: setattr(reader.budget, "remaining", reader.budget.reserve_requests)
         outcome = execute_candidate(reader, reader, api, api, writer, api.policy(),
                                     f.context, 40, f.raw, 50)
         self.assertEqual(outcome["state"], "BLOCKED_BEFORE_SEND")
-        self.assertEqual(reader.budget.remaining, 0)
+        self.assertEqual(reader.budget.remaining, PRODUCT_RECOVERY)
         self.assertEqual(api.merge_sends, 0)
         self.assertGreater(api.check_writes, 0)
         self.assertEqual(api.checks[-1]["conclusion"], "failure")
@@ -670,6 +683,147 @@ class RecoveredIntegrationTests(unittest.TestCase):
             execute_candidate(reader, reader, api, api, writer, api.policy(),
                               f.context, 40, f.raw, 50)
         self.assertEqual(api.merge_sends, 0)
+
+
+    def test_recovered_multipage_inventories_and_accumulated_signed_history(self):
+        base, f, api, service, config = self.delivery()
+        # 201 comments, plus multiple pages of jobs/artifacts/checks. These
+        # are unrelated to the exact delivery and must not change its merit.
+        f.api.comments.extend({"id": 1000 + i, "body": "unrelated discussion",
+                               "user": {"id": 42, "login": "fixture-other", "type": "User"}}
+                              for i in range(200))
+        f.api.extra_jobs = [{"id": 1000 + i, "name": f"other-job-{i}"} for i in range(100)]
+        f.api.extra_artifacts = [{"id": 1000 + i, "name": f"other-artifact-{i}"} for i in range(100)]
+        api.checks.extend({"id": 1000 + i, "name": f"other-check-{i}",
+                           "head_sha": f.identity["head_sha"], "app": {"id": 999},
+                           "status": "completed", "conclusion": "success"} for i in range(100))
+        seed = fixtures.SignedGitDecisionLedger(base.git, genesis=fixtures.git_fixture.GENESIS,
+                                               keys=base.keys, incremental=True)
+        for i in range(8):
+            seed.append(event("observe", 100 + i, 1000 + i, review_sha256="4" * 64))
+            seed.append(event("revoke", 100 + i, 1000 + i))
+        self.assertEqual(len(seed.read()[2]), 16)
+        self.record(f, service)
+        reader, writer = service()
+        self.assertEqual(reconcile_current(reader, writer, f.context, 40, f.raw)["state"],
+                         "CURRENT_OBSERVED")
+        reader, writer = service()
+        result = execute_candidate(reader, reader, api, api, writer, api.policy(),
+                                   f.context, 40, f.raw, 50)
+        self.assertEqual(result["state"], "MERGE_CONFIRMED")
+        self.assertEqual(api.merge_sends, 1)
+        self.assertGreaterEqual(reader.budget.remaining, PRODUCT_RECOVERY)
+        self.assertGreaterEqual(writer.api.budget.remaining, LEDGER_RECOVERY)
+        pages = reader.api.page_requests
+        self.assertTrue(any(path.endswith("/comments") and page == 3 for path, page in pages))
+        for marker in ("/jobs", "/artifacts", "/check-runs?"):
+            self.assertTrue(any(marker in path and page == 2 for path, page in pages), marker)
+        _, states, operations = base.ledger.read()
+        self.assertEqual(states[22]["status"], "consumed")
+        self.assertTrue(all(states[100 + i]["status"] == "revoked" for i in range(8)))
+        self.assertGreaterEqual(len(operations), 16)
+        print(f"RECOVERED_MULTIPAGE_BUDGET product={600 - reader.budget.remaining} "
+              f"ledger={900 - writer.api.budget.remaining} history=16 comments=201")
+
+    def test_capacity_refused_before_any_durable_effect(self):
+        base, f, api, service, _ = self.delivery()
+        before = base.git.writes
+        reader, writer = service(50)
+        with self.assertRaises(CapacityBlocked):
+            record_current(reader, writer, f.context, 40, f.raw, 50)
+        self.assertEqual(base.git.writes, before)
+        self.assertEqual(base.ledger.read()[1], {})
+        self.record(f, service)
+        before = base.git.writes
+        reader, writer = service(50)
+        self.assertEqual(reconcile_current(reader, writer, f.context, 40, f.raw)["state"],
+                         "BLOCKED_CAPACITY")
+        reader, writer = service(350)
+        with self.assertRaises(CapacityBlocked):
+            execute_candidate(reader, reader, api, api, writer, api.policy(), f.context, 40, f.raw, 50)
+        self.assertEqual(base.git.writes, before)
+        self.assertEqual(base.ledger.read()[1][22]["status"], "decided")
+        self.assertEqual(api.check_writes, 0)
+        self.assertEqual(api.merge_sends, 0)
+
+    def test_ledger_admission_counts_cold_authenticated_history(self):
+        base, f, api, service, _ = self.delivery()
+        self.record(f, service)
+        seed = fixtures.SignedGitDecisionLedger(base.git, genesis=fixtures.git_fixture.GENESIS,
+                                               keys=base.keys, incremental=True)
+        for i in range(5):
+            seed.append(event("observe", 100 + i, 1000 + i, review_sha256="4" * 64))
+            seed.append(event("revoke", 100 + i, 1000 + i))
+        before = base.git.writes
+        reader, writer = service(ledger_limit=325)
+        with self.assertRaises(CapacityBlocked):
+            execute_candidate(reader, reader, api, api, writer, api.policy(), f.context, 40, f.raw, 50)
+        self.assertEqual(base.git.writes, before)
+        self.assertEqual(base.ledger.read()[1][22]["status"], "decided")
+        self.assertEqual(api.check_writes, 0)
+        self.assertEqual(api.merge_sends, 0)
+
+    def test_ledger_holdback_compensates_but_absolute_exhaustion_is_unknown(self):
+        for absolute in (False, True):
+            with self.subTest(absolute=absolute):
+                base, f, api, service, _ = self.delivery()
+                self.record(f, service)
+                reader, writer = service()
+                api.after_success_check = lambda: setattr(writer.api.budget, "remaining",
+                    0 if absolute else writer.api.budget.reserve_requests)
+                outcome = execute_candidate(reader, reader, api, api, writer, api.policy(),
+                                            f.context, 40, f.raw, 50)
+                self.assertEqual(outcome["state"], "BLOCKED_UNKNOWN" if absolute else "BLOCKED_BEFORE_SEND")
+                self.assertEqual(api.merge_sends, 0)
+                self.assertEqual(api.checks[-1]["conclusion"], "failure")
+                state = base.ledger.read()[1][22]
+                self.assertEqual(state["status"], "consumed")
+                self.assertEqual(state["integration"]["state"], "reserved" if absolute else "aborted_before_send")
+                reader, writer = service()
+                with self.assertRaises(ValueError):
+                    execute_candidate(reader, reader, api, api, writer, api.policy(),
+                                      f.context, 40, f.raw, 50)
+                self.assertEqual(api.merge_sends, 0)
+
+    def test_shared_absolute_deadline_expires_without_send_or_false_compensation(self):
+        base, f, api, service, _ = self.delivery()
+        self.record(f, service)
+        reader, writer = service()
+        self.assertEqual(reader.budget.deadline, writer.api.budget.deadline)
+        def expire():
+            deadline = time.monotonic() - 1
+            reader.budget.deadline = writer.api.budget.deadline = deadline
+        api.after_success_check = expire
+        outcome = execute_candidate(reader, reader, api, api, writer, api.policy(),
+                                    f.context, 40, f.raw, 50)
+        self.assertEqual(outcome["state"], "BLOCKED_UNKNOWN")
+        self.assertEqual(api.merge_sends, 0)
+        self.assertEqual(base.ledger.read()[1][22]["integration"]["state"], "reserved")
+        reader, writer = service()
+        with self.assertRaises(ValueError):
+            execute_candidate(reader, reader, api, api, writer, api.policy(), f.context, 40, f.raw, 50)
+        self.assertEqual(api.merge_sends, 0)
+
+    def test_post_send_exhaustion_retains_signed_uncertainty_and_never_resends(self):
+        base, f, api, service, _ = self.delivery()
+        self.record(f, service)
+        reader, writer = service()
+        api.on_merge_send = lambda: setattr(reader.budget, "remaining", 1)
+        outcome = execute_candidate(reader, reader, api, api, writer, api.policy(),
+                                    f.context, 40, f.raw, 50)
+        self.assertEqual(outcome["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(reader.budget.remaining, 0)
+        self.assertEqual(api.merge_sends, 1)
+        attempt = base.ledger.read()[1][22]["integration"]
+        self.assertEqual(attempt["state"], "sending")
+        self.assertTrue(attempt.get("review_observation"))
+        reader, writer = service()
+        with self.assertRaises(ValueError):
+            execute_candidate(reader, reader, api, api, writer, api.policy(), f.context, 40, f.raw, 50)
+        reader, writer = service()
+        result = reconcile_sent(reader, writer, 22)
+        self.assertEqual(result["state"], "MERGE_CONFIRMED_REVIEW_UNKNOWN")
+        self.assertEqual(api.merge_sends, 1)
 
 if __name__ == "__main__":
     unittest.main()

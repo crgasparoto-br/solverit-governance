@@ -424,6 +424,11 @@ def verify_live(api, review_input, policy, comment_id):
             and owner.get("id") == user.get("id") and owner.get("login") == user.get("login"),
             "review operator is no longer the authorized repository owner")
     recovered = recovered_review(selected, validator)
+    # A bounded M4 operation may not switch from textual to recovered
+    # review after the capacity admission probe.
+    if recovered and getattr(api, "capacity_depth", 0):
+        require(getattr(api, "recovered_admitted", False),
+                "recovered review requires prior M4 capacity admission")
     verified_input = with_provenance(api, review_input, policy) if recovered else review_input
     receipt = verify_comment(selected, verified_input, policy)
     original = validator.review_snapshot(selected, repo, pr)

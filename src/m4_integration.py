@@ -21,6 +21,7 @@ from .m3_review import collect_input, operator_policy, verify_live
 from .m4_record import decision_for, event
 from .m4_review_observation import observe_after_send
 from .m4_reconcile import OPERATION_ERRORS, reconcile_current
+from .m4_capacity import delivery_capacity, recovery_capacity, require_send_capacity
 from .signed_ledger import SignedGitDecisionLedger
 
 POLICY_PATH = ROOT / "policy/integration.json"
@@ -178,6 +179,11 @@ def reserved_state(ledger, pull, reservation):
 
 
 def settle(ledger, reservation, kind, **fields):
+    with recovery_capacity(None, ledger):
+        return _settle(ledger, reservation, kind, **fields)
+
+
+def _settle(ledger, reservation, kind, **fields):
     row = event(kind, reservation["pull_request"], reservation["comment_id"],
                 reservation_operation=reservation["operation"], **fields)
     ledger.append(row)
@@ -208,6 +214,11 @@ def confirmed_outcome(pull, head, attempt, review_state):
 
 def reconcile_sent(api, ledger, pull, *, response_sha=None):
     """Reconcile actual merge and review observations; never send a merge."""
+    with recovery_capacity(api, ledger):
+        return _reconcile_sent(api, ledger, pull, response_sha=response_sha)
+
+
+def _reconcile_sent(api, ledger, pull, *, response_sha=None):
     positive(pull)
     attempt = {}
     try:
@@ -281,6 +292,13 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
     The exact positive check is only a companion to the exclusive executor;
     it is not itself a durable permission. No exception causes a merge retry.
     """
+    with delivery_capacity(product_api, ledger, context, artifact_id, raw, "integrate", comment_id):
+        return _execute_candidate(product_api, rules_api, check_api, merge_api, ledger,
+                                  policy, context, artifact_id, raw, comment_id)
+
+
+def _execute_candidate(product_api, rules_api, check_api, merge_api, ledger, policy, context,
+                       artifact_id, raw, comment_id):
     require(policy["enabled"] is True and policy["repository"] == REPO,
             "integration is inactive")
     require(isinstance(ledger, SignedGitDecisionLedger), "signed ledger required")
@@ -305,6 +323,7 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
                         base_sha=identity["base_sha"], head_sha=identity["head_sha"],
                         tree_sha=identity["tree_sha"], merge_preview_sha=identity["merge_preview_sha"],
                         executor_actor_id=policy["executor_actor_id"])
+    require_send_capacity(product_api, ledger)
     ledger.append(reservation, require_new=True, expected_head=head)
     check = None
     receipt = {"reservation_operation": reservation["operation"],
@@ -319,8 +338,10 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
         require(live_material(product_api, context, artifact_id, raw, comment_id) == (identity, decision),
                 "delivery changed before check")
         reserved_state(ledger, pull, reservation)
+        require_send_capacity(product_api, ledger)
         check = ensure_pending_check(check_api, repository=REPO, head_sha=identity["head_sha"],
                                      app_id=app_id, external_id=external_id, details_url=details)
+        require_send_capacity(product_api, ledger)
         finish_check(check_api, check, repository=REPO, app_id=app_id, conclusion="success",
                      receipt=receipt, details_url=details)
         readback = product_api.request(f"/repos/{REPO}/check-runs/{check.check_id}")
@@ -357,7 +378,11 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
     send_event = event("send_started", pull, comment_id,
                        reservation_operation=reservation["operation"])
     try:
+        require_send_capacity(product_api, ledger)
         ledger.append(send_event, require_new=True, expected_head=fence_head)
+        # If the normal budget expired after the signed start, do NOT send;
+        # the start remains uncertain to future invocations and cannot retry.
+        require_send_capacity(product_api, ledger)
     except OPERATION_ERRORS:
         try:
             finish_check(check_api, check, repository=REPO, app_id=app_id, conclusion="failure",
@@ -365,11 +390,12 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
         except OPERATION_ERRORS:
             return outcome("BLOCKED_UNKNOWN", pull, reason="send_fence_and_check_unconfirmed")
         try:
-            _head, current, _ops = ledger.read()
-            attempt = current[pull]["integration"]
-            if attempt["state"] == "reserved" and attempt["reservation"] == reservation:
-                settle(ledger, reservation, "aborted_before_send")
-                return outcome("BLOCKED_BEFORE_SEND", pull, reason="send_fence_not_acquired")
+            with recovery_capacity(product_api, ledger):
+                _head, current, _ops = ledger.read()
+                attempt = current[pull]["integration"]
+                if attempt["state"] == "reserved" and attempt["reservation"] == reservation:
+                    settle(ledger, reservation, "aborted_before_send")
+                    return outcome("BLOCKED_BEFORE_SEND", pull, reason="send_fence_not_acquired")
         except OPERATION_ERRORS:
             pass
         return outcome("BLOCKED_UNKNOWN", pull, reason="send_fence_outcome_unconfirmed")

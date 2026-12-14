@@ -14,6 +14,7 @@ from .decision_ledger import integration_blocked
 from .m2_transport import Context, admin_policy, positive, require
 from .m3_review import PREFIX, collect_input, load_pinned, operator_policy, verify_live
 from .signed_ledger import SignedGitDecisionLedger
+from .m4_capacity import delivery_capacity, recovery_capacity
 
 
 def hash_value(value: Any) -> str:
@@ -31,6 +32,11 @@ def read_state(ledger: SignedGitDecisionLedger, pull: int) -> dict[str, Any]:
 
 
 def revoke_known(ledger: SignedGitDecisionLedger, pull: int, comment: int) -> None:
+    with recovery_capacity(None, ledger):
+        _revoke_known(ledger, pull, comment)
+
+
+def _revoke_known(ledger, pull, comment):
     state = read_state(ledger, pull)
     if state["watermark"] != comment or state["status"] == "revoked":
         return
@@ -111,6 +117,11 @@ def decision_for(review_input, receipt, context, comment_id, operator_policy_sha
 def record_current(product_api, ledger: SignedGitDecisionLedger, context: Context,
                    artifact_id: int, raw: bytes, comment_id: int) -> dict[str, Any]:
     """Never trust a caller-supplied M3 receipt; reconstruct it through the real path."""
+    with delivery_capacity(product_api, ledger, context, artifact_id, raw, "record", comment_id):
+        return _record_current(product_api, ledger, context, artifact_id, raw, comment_id)
+
+
+def _record_current(product_api, ledger, context, artifact_id, raw, comment_id):
     require(isinstance(ledger, SignedGitDecisionLedger), "authenticated signed ledger required")
     positive(comment_id)
     evidence_policy, _ = admin_policy()

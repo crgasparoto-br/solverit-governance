@@ -39,20 +39,27 @@ class PagedProduct:
 
     def __init__(self, api):
         self.api = api
+        self.on_request = None
+        self.page_requests = []
 
     def request(self, path, *, method="GET", data=None):
         if method != "GET" or data is not None:
             raise AssertionError("product mutation attempted")
+        if self.on_request is not None:
+            self.on_request(path)
         if "per_page=100&page=" not in path:
             return self.api.request(path)
         base, page = path.rsplit("per_page=100&page=", 1)
         base = base[:-1]
-        if page != "1":
-            raise AssertionError("unexpected fixture page")
+        page = int(page)
+        if page < 1:
+            raise AssertionError("invalid fixture page")
+        self.page_requests.append((base, page))
         field = ("jobs" if base.endswith("/jobs") else "artifacts" if base.endswith("/artifacts")
                  else "check_runs" if "/check-runs?" in base else None)
         rows = self.api.pages(base, field=field)
-        return {"total_count": len(rows), field: rows} if field else rows
+        batch = rows[(page - 1) * 100:page * 100]
+        return {"total_count": len(rows), field: batch} if field else batch
 
 
 class M4ReconciliationTests(unittest.TestCase):

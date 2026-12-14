@@ -190,6 +190,8 @@ class M3FixtureApi(FixtureApi):
                        "status": "modified", "changes": 2}]
         self.comments = []
         self.recovery_commits = None
+        self.extra_jobs = []
+        self.extra_artifacts = []
 
     def configure_recovery(self, commits, changed_files):
         """Expand the simulated external material, before sealing the M2 ZIP."""
@@ -264,6 +266,9 @@ class M3FixtureApi(FixtureApi):
         result = super().pages(path, field=field)
         if field == "jobs":
             result.append(copy.deepcopy(self.consumer))
+            result.extend(copy.deepcopy(self.extra_jobs))
+        if field == "artifacts":
+            result.extend(copy.deepcopy(self.extra_artifacts))
         return result
 
 

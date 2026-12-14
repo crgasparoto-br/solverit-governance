@@ -316,3 +316,47 @@ installation of this candidate, new M2/M3 collection under that exact SHA is
 required; evidence from earlier authority stays historical, not silently
 transferred. No controller, App, ledger, integration, ruleset or activation
 pin changes here. A-003 remains open.
+
+### M4 recovered-delivery capacity and signed history (inactive candidate)
+
+A recovered review is admitted before a new durable observation, decision or
+reservation only after read-only capacity probes count the actual pages of
+comments, M2 jobs/artifacts and (for integration) checks, the material shape,
+and a cold authenticated ledger replay. A conservative forecast counts the
+repeated M2/M3 walks, additional rule/check/base reads, initial immutable
+objects and 32 extra product requests for drift. This is planning, not
+evidence: all existing material and review validation still executes. An
+admission refusal is blocking, not a positive decision or a semantic
+revocation; normal verification failures after observation retain their
+existing compensation behavior.
+
+The total 600 product / 900 ledger / 300 second policy is unchanged. Admitted
+recovery reserves at least 64 product requests (more for large comment
+inventories), 120 ledger requests and 45 seconds inside those totals for
+compensation and post-send readback. Normal work cannot consume that reserve;
+recovery cannot extend the absolute deadline or replenish either budget.
+A missed or expired reserve never authorizes a send. Exhaustion during
+compensation or readback can remain signed unknown/unresolved; there is no
+automatic retry or claim that revocation was confirmed.
+
+Each bounded service reuses only SHA-addressed immutable product tree/blob
+responses within a 192 MiB process-local bound. Blobs are hash-checked; every
+consumer still validates the object; mutable PRs, issues, refs, comments,
+runs, jobs, artifacts, checks and commit/provenance reads remain fresh.
+The signed ledger authenticates its entire history from the pinned genesis
+and floor once per service, then authenticates and applies each new signed
+suffix against the last verified head. Every read observes the live ref at
+both ends; rollback/divergence, failed signature or changed ref block; no
+state is cached across process restarts, no caller supplies a checkpoint,
+and cached state is not returned by reference. This reduces the repeated
+REST cost from multiplicative history walks to one cold replay plus new
+events and live ref reads. A very large cold history still fails admission
+within the original limits; durable checkpoint/rotation would require a
+separate reviewed protocol, not an automatic truncation.
+
+Offline tests cover the exact recovered material shapes, 201 comments,
+multi-page jobs/artifacts/checks, 16 historical signed events, pre-admission
+refusal, normal quota exhaustion, absolute ledger/deadline exhaustion and
+post-send readback uncertainty. They do not measure live GitHub latency or
+prove operational activation. All A-003 and protected-runtime prerequisites
+remain open.
