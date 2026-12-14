@@ -135,3 +135,34 @@ rollback resistance requires independently verified no-force/delete rules and
 exclusive writer/read consistency. Events deleted before first observation
 remain unknowable. M4b must handle broader reconciliation/unavailability and
 M4c exclusive integration. The product hard stop and inactive policy remain.
+
+## M4b reconciliation candidate (inactive)
+
+The backend contract is versioned in `policy/ledger-backend.json`. It starts
+with all operational pins unset and enabled=false. A future approved revision
+must pin genesis, minimum retained history head, public DER key/digest, writer
+App, installation and ruleset. A protected operator preflight can inspect the
+inactive configuration with `python -m src.m4_backend --preflight`; it never
+reads secrets, acquires a token or enables a writer. The factory is a library
+boundary for a future already authenticated writer, not enforcement of App
+identity or effective GitHub rules.
+
+`src/m4_reconcile.py` replays signed history and reconstructs the exact M2/M3
+input, rechecks the current operator review and compares every signed decision
+digest. It never creates a positive decision. It returns a transient observation
+only. A failure invalidates a known observation when a compensating signed
+revocation can be read back; failure of readback returns BLOCKED_UNKNOWN. A
+competing newer observation is not revoked by an older run. If the ledger
+cannot be read, no write is attempted. There is no automatic retry of uncertain
+revocations. The pinned minimum head rejects rollback below that anchor;
+a reset to a later valid ancestor is not distinguishable absent external
+monotonic enforcement. All configured API limits count individual calls
+including pagination. A single in-flight network call may outlast the
+session deadline; subsequent operations block, so unknown outcomes are not
+promoted to success. Full replay is intentionally bounded; if limits are hit,
+stop for separately reviewed checkpoint/retention design, do not reset history.
+
+No live administrative writer, automatic scheduler, check emission or product
+integration is enabled here. The operational writer installation/ruleset
+identity and exclusive-merge enforcement still require reviewed configuration
+and a real pilot. Do not interpret CURRENT_OBSERVED as permission to merge.

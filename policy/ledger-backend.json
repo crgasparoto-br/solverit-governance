@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "repository": "crgasparoto-br/solverit-governance",
+  "ref": "refs/heads/solverit-decision-ledger",
+  "genesis": null,
+  "minimum_head": null,
+  "public_key_der_hex": null,
+  "public_key_sha256": null,
+  "writer_app_id": null,
+  "writer_installation_id": null,
+  "writer_ruleset_id": null,
+  "limits": {
+    "product_requests": 600,
+    "ledger_requests": 900,
+    "seconds": 300
+  }
+}

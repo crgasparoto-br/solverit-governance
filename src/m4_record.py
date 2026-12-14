@@ -6,6 +6,7 @@ reviewed protected ref, genesis, key and exclusive writer are required.
 from __future__ import annotations
 
 import hashlib
+import subprocess
 from typing import Any
 
 from .controller import Blocked, canonical
@@ -79,6 +80,21 @@ def observe_current(api, ledger: SignedGitDecisionLedger, repository: str, pull:
     return selected, review_sha
 
 
+def decision_for(review_input, receipt, context, comment_id, operator_policy_sha):
+    require(receipt["kind"] == "REVIEW_VALIDATED_NOT_AUTHORIZATION"
+            and receipt["review_comment_id"] == comment_id
+            and receipt["evidence"] == review_input["evidence"],
+            "review receipt differs from reconstructed evidence")
+    evidence = review_input["evidence"]
+    return event("decision", context.pull_number, comment_id,
+                 identity_sha256=hash_value(review_input["packet"]["identity"]),
+                 policy_sha256=hash_value({"operator": operator_policy_sha,
+                                          "evidence": evidence["evidence_policy_sha256"],
+                                          "admin_sha": context.admin_sha}),
+                 evidence_sha256=hash_value(evidence),
+                 review_sha256=receipt["review_body_sha256"])
+
+
 def record_current(product_api, ledger: SignedGitDecisionLedger, context: Context,
                    artifact_id: int, raw: bytes, comment_id: int) -> dict[str, Any]:
     """Never trust a caller-supplied M3 receipt; reconstruct it through the real path."""
@@ -96,13 +112,7 @@ def record_current(product_api, ledger: SignedGitDecisionLedger, context: Contex
         require(collect_input(product_api, context, artifact_id, raw) == review_input
                 and verify_live(product_api, review_input, policy, comment_id) == receipt,
                 "review or evidence changed before recording")
-        evidence = review_input["evidence"]
-        decision = event("decision", pull, comment_id,
-                         identity_sha256=hash_value(review_input["packet"]["identity"]),
-                         policy_sha256=hash_value({"operator": policy_sha,
-                                                  "evidence": evidence["evidence_policy_sha256"],
-                                                  "admin_sha": context.admin_sha}),
-                         evidence_sha256=hash_value(evidence), review_sha256=review_sha)
+        decision = decision_for(review_input, receipt, context, comment_id, policy_sha)
         ledger.append(decision)
         require(collect_input(product_api, context, artifact_id, raw) == review_input
                 and verify_live(product_api, review_input, policy, comment_id) == receipt,
@@ -111,12 +121,12 @@ def record_current(product_api, ledger: SignedGitDecisionLedger, context: Contex
         state = states.get(pull) or {}
         require(state.get("status") == "decided" and state.get("decision") == decision,
                 "recorded decision is no longer current")
-    except (ValueError, OSError, RuntimeError) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         # This compensates only the exact observed review, never a newer
         # watermark. No retry of an uncertain append or any integration action.
         try:
             revoke_known(ledger, pull, comment_id)
-        except (ValueError, OSError, RuntimeError) as revoke_error:
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as revoke_error:
             raise Blocked("decision recording failed and revocation is unconfirmed") from revoke_error
         raise Blocked("decision recording blocked") from exc
     return {"kind": "M4_LEDGER_RECORD_NOT_AUTHORIZATION", "ledger_head": head,

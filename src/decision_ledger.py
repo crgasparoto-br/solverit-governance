@@ -79,8 +79,10 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
 class GitDecisionLedger:
     """Append-only Git ledger. A successful replay does not imply a current decision."""
 
-    def __init__(self, api: Any, *, genesis: str):
+    def __init__(self, api: Any, *, genesis: str, minimum_head: str | None = None):
         _require(_sha(genesis), "pinned ledger genesis is required")
+        _require(minimum_head is None or _sha(minimum_head), "invalid pinned history floor")
+        self.minimum_head = minimum_head or genesis
         self.api = api
         self.genesis = genesis
         self.prefix = f"/repos/{ADMIN}"
@@ -135,6 +137,7 @@ class GitDecisionLedger:
             parent = parents[0]["sha"]
             events.append(self.decode_event(raw, parent))
             cursor = parent
+        _require(self.minimum_head in seen | {self.genesis}, "ledger is older than or diverges from pinned history floor")
         state: dict[int, dict[str, Any]] = {}
         operations: dict[str, dict[str, Any]] = {}
         for event in reversed(events):
@@ -143,6 +146,7 @@ class GitDecisionLedger:
                      "duplicate ledger operation")
             apply_event(state, event)
             operations[operation] = event
+        _require(self.head() == head, "ledger ref changed during replay")
         return head, state, operations
 
     def append(self, event: dict[str, Any]) -> str:

@@ -71,8 +71,8 @@ class Ed25519Events:
 class SignedGitDecisionLedger(GitDecisionLedger):
     """Only signed v2 events are admitted; the old unsigned prototype is not migrated."""
 
-    def __init__(self, api: Any, *, genesis: str, keys: Ed25519Events):
-        super().__init__(api, genesis=genesis)
+    def __init__(self, api: Any, *, genesis: str, keys: Ed25519Events, minimum_head: str | None = None):
+        super().__init__(api, genesis=genesis, minimum_head=minimum_head)
         _require(isinstance(keys, Ed25519Events), "pinned ledger key required")
         self.keys = keys
 
