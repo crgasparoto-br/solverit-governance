@@ -44,10 +44,10 @@ If the GitHub API is unavailable, an already visible check may remain green
 and cannot necessarily be revoked. Keep the product ruleset unchanged and
 do not use this prototype as an integration authority.
 
-An inactive M4 ledger component, `src/decision_ledger.py`, models an append-only
-history on an administrative Git ref. It is not connected to M3, the approval
-controller, a workflow or an integration executor; M4a is therefore incomplete.
-Its tests use an in-memory Git API fixture, not GitHub or independent runners.
+The inactive M4 ledger models an append-only history on an administrative Git
+ref. The signed M4a service connects it to M3, but not to the approval
+controller, a workflow or an integration executor. Its tests use an in-memory
+Git API fixture, not GitHub or independent runners.
 The component requires a separately pinned genesis, authenticated GitHub
 access and an existing protected ref with exclusive trusted writers and no
 deletion or force updates. These protections are not configured or verified
@@ -133,8 +133,8 @@ No public ledger writer, credentials, ref protection, workflow wiring or
 operational pilot is installed. A signed old ancestor remains valid bytes;
 rollback resistance requires independently verified no-force/delete rules and
 exclusive writer/read consistency. Events deleted before first observation
-remain unknowable. M4b must handle broader reconciliation/unavailability and
-M4c exclusive integration. The product hard stop and inactive policy remain.
+remain unknowable. M4b adds a reconciliation candidate; M4c must address
+exclusive integration. The product hard stop and inactive policy remain.
 
 ## M4b reconciliation candidate (inactive)
 
@@ -154,7 +154,9 @@ only. A failure invalidates a known observation when a compensating signed
 revocation can be read back; failure of readback returns BLOCKED_UNKNOWN. A
 competing newer observation is not revoked by an older run. If the ledger
 cannot be read, no write is attempted. There is no automatic retry of uncertain
-revocations. The pinned minimum head rejects rollback below that anchor;
+revocations. Expected operational failures are logged by exception type without
+raw details; unexpected errors propagate instead of being reported as ordinary
+reconciliation outcomes. The pinned minimum head rejects rollback below that anchor;
 a reset to a later valid ancestor is not distinguishable absent external
 monotonic enforcement. All configured API limits count individual calls
 including pagination. A single in-flight network call may outlast the

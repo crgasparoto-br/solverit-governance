@@ -1,10 +1,16 @@
 """Reconcile existing signed decisions; never create a positive decision or merge."""
 from __future__ import annotations
 
+import logging
+import subprocess
+
 from .m2_transport import Context, admin_policy, positive, require
 from .m3_review import collect_input, operator_policy, verify_live
 from .m4_record import ObservationBlocked, decision_for, observe_current, revoke_known
 from .signed_ledger import SignedGitDecisionLedger
+
+LOGGER = logging.getLogger(__name__)
+OPERATION_ERRORS = (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError)
 
 
 def result(state, pull, *, head=None, watermark=None, reason=None):
@@ -30,10 +36,8 @@ def block_known(ledger, pull, watermark, reason):
             return result("SUPERSEDED", pull, head=head, watermark=state["watermark"], reason=reason)
         if state["watermark"] == watermark and state["status"] == "revoked":
             return result("REVOKED", pull, head=head, watermark=watermark, reason=reason)
-    except Exception:
-        # Includes subprocess timeout and malformed REST data. Never retry
-        # uncertain revocation or claim a successful write from an exception.
-        pass
+    except OPERATION_ERRORS as exc:
+        LOGGER.warning("Revocation unconfirmed: %s", type(exc).__name__)
     return result("BLOCKED_UNKNOWN", pull, watermark=watermark, reason="revocation_unconfirmed")
 
 
@@ -49,7 +53,8 @@ def reconcile_current(product_api, ledger: SignedGitDecisionLedger, context: Con
     pull = positive(context.pull_number)
     try:
         _head, state = snapshot(ledger, pull)
-    except Exception:
+    except OPERATION_ERRORS as exc:
+        LOGGER.warning("Ledger read unavailable: %s", type(exc).__name__)
         return result("BLOCKED_UNKNOWN", pull, reason="ledger_read_unavailable")
     watermark = state["watermark"]
     try:
@@ -82,7 +87,8 @@ def reconcile_current(product_api, ledger: SignedGitDecisionLedger, context: Con
     except ObservationBlocked as exc:
         # Observation and compensation have one owner in this path.
         return block_known(ledger, pull, exc.watermark, "observed_review_invalid")
-    except Exception:
+    except OPERATION_ERRORS as exc:
+        LOGGER.warning("Live revalidation failed: %s", type(exc).__name__)
         # Revoke only the last known watermark. A competing newer observation
         # cannot be revoked by this stale run. Unknown is always blocking.
         return block_known(ledger, pull, watermark, "live_revalidation_failed")

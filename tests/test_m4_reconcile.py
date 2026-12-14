@@ -5,12 +5,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.controller import Blocked
 from src.m3_review import collect_input
 from src.m4_backend import BoundedApi, RequestBudget, load_backend, open_candidate_service, open_reader
 from src.m4_record import record_current
-from src.m4_reconcile import reconcile_current
+from src.m4_reconcile import block_known, reconcile_current
 from src.signed_ledger import Ed25519Events, SignedGitDecisionLedger
 import test_decision_ledger as git_fixture
 import test_m2_transport as transport_fixture
@@ -127,6 +128,19 @@ class M4ReconciliationTests(unittest.TestCase):
         before = self.git.writes
         observation = self.reconcile()
         self.assertEqual(observation["state"], "BLOCKED_UNKNOWN")
+        self.assertEqual(self.git.writes, before)
+
+    def test_unexpected_error_is_not_hidden_or_compensated(self):
+        before = self.git.writes
+        with patch("src.m4_reconcile.collect_input", side_effect=RuntimeError("programming error")):
+            with self.assertRaisesRegex(RuntimeError, "programming error"):
+                self.reconcile()
+        with patch.object(self.ledger, "read", side_effect=RuntimeError("programming error")):
+            with self.assertRaisesRegex(RuntimeError, "programming error"):
+                self.reconcile()
+        with patch("src.m4_reconcile.revoke_known", side_effect=RuntimeError("programming error")):
+            with self.assertRaisesRegex(RuntimeError, "programming error"):
+                block_known(self.ledger, 22, 50, "test")
         self.assertEqual(self.git.writes, before)
 
     def test_pinned_floor_blocks_rollback_even_with_valid_signed_ancestor(self):
