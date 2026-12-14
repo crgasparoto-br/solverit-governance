@@ -16,7 +16,7 @@ from pathlib import Path
 from .controller import GitHub, load_policy as load_controller_policy
 from .independent_evidence import _tree_blobs, authenticated_target
 from .m2_transport import (
-    ACTIONS_APP, ADMIN, ADMIN_ID, OPERATOR_ID, MAX_ZIP, ROOT, Context,
+    ACTIONS_APP, ADMIN, MAX_ZIP, ROOT, Context,
     admin_policy, digest, instant, lane, live_context, positive, require,
     strict_json, target, verify_origin, verify_package,
 )

@@ -1,3 +1,4 @@
+import base64
 import copy
 import io
 import json
@@ -6,10 +7,12 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from src.m3_review import PREFIX, VERIFIER_JOB, collect_input, load_pinned, operator_policy, verify_live
+from src.m2_wheelhouse import git_blob_sha
 from src.m2_sandbox import load_sandbox, write_local_manifest
 from src.m2_transport import (
     ACTIONS_APP, ADMIN, ADMIN_ID, FILES, MANIFEST, OPERATOR_ID, PRODUCER, WORKFLOW,
-    Context, admin_policy, digest, manifest_for, read_payload, verify_origin, verify_package,
+    Context, admin_policy, digest, manifest_for, read_payload, target, verify_origin, verify_package,
 )
 
 
@@ -147,6 +150,164 @@ class M2TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "test inventory"):
                 manifest_for(read_payload(path), self.identity, self.context,
                              self.policy_digest, self.targets)
+
+
+
+class M3FixtureApi(FixtureApi):
+    """Only external REST responses are simulated; all packet/validators are real."""
+
+    def __init__(self, context):
+        super().__init__(context, b"pending")
+        self.run.update(status="completed", conclusion="success")
+        self.consumer = {**self.job, "id": 21, "name": VERIFIER_JOB,
+                         "started_at": "2026-12-14T12:05:01Z",
+                         "completed_at": "2026-12-14T12:06:00Z",
+                         "check_run_url": f"https://api.github.com{self.prefix}/check-runs/31"}
+        self.consumer_check = {**self.check, "id": 31, "name": VERIFIER_JOB}
+        self.product = "/repos/crgasparoto-br/solverskills"
+        self.owner = {"id": OPERATOR_ID, "login": "crgasparoto-br", "type": "User"}
+        self.base_sha, self.head_sha, self.preview_sha = "b" * 40, "c" * 40, "d" * 40
+        self.base_tree, self.head_tree = "e" * 40, "f" * 40
+        self.issue = {"number": 23, "title": "Fixture", "state": "open",
+                      "body": "## Acceptance criteria\n- [ ] Must validate exact material."}
+        self.pr = {"number": 22, "state": "open", "draft": False,
+                   "body": "Refs #23", "changed_files": 1, "merge_commit_sha": self.preview_sha,
+                   "base": {"ref": "main", "sha": self.base_sha,
+                            "repo": {"full_name": self.product.removeprefix("/repos/")}},
+                   "head": {"sha": self.head_sha,
+                            "repo": {"full_name": self.product.removeprefix("/repos/")}}}
+        self.before, self.after = b"old\n", b"new\n"
+        self.blobs = {}
+        self.trees = {}
+        for tree, raw in ((self.base_tree, self.before), (self.head_tree, self.after)):
+            sha = git_blob_sha(raw)
+            self.blobs[sha] = {"sha": sha, "encoding": "base64", "size": len(raw),
+                               "content": base64.b64encode(raw).decode("ascii")}
+            self.trees[tree] = {"sha": tree, "truncated": False,
+                                "tree": [{"path": "src/check.py", "type": "blob", "mode": "100644",
+                                          "sha": sha, "size": len(raw)}]}
+        self.files = [{"filename": "src/check.py", "sha": git_blob_sha(self.after),
+                       "status": "modified", "changes": 2}]
+        self.comments = []
+
+    def request(self, path):
+        if path == f"{self.prefix}/check-runs/31":
+            return copy.deepcopy(self.consumer_check)
+        if path.startswith(self.product):
+            suffix = path.removeprefix(self.product)
+            if suffix == "":
+                return {"owner": copy.deepcopy(self.owner)}
+            if suffix == "/pulls/22":
+                return copy.deepcopy(self.pr)
+            if suffix == "/issues/23":
+                return copy.deepcopy(self.issue)
+            if suffix.startswith("/issues/comments/"):
+                comment_id = int(suffix.rsplit("/", 1)[1])
+                return copy.deepcopy(next(row for row in self.comments if row["id"] == comment_id))
+            if suffix.startswith("/git/commits/"):
+                sha = suffix.rsplit("/", 1)[1]
+                if sha == self.preview_sha:
+                    return {"sha": sha, "tree": {"sha": self.head_tree},
+                            "parents": [{"sha": self.base_sha}, {"sha": self.head_sha}]}
+                return {"sha": sha, "tree": {"sha": {self.base_sha: self.base_tree,
+                                                     self.head_sha: self.head_tree}[sha]}}
+            if suffix.startswith("/git/trees/"):
+                sha = suffix.rsplit("/", 1)[1].split("?", 1)[0]
+                if "recursive=1" in suffix:
+                    return copy.deepcopy(self.trees[sha])
+                return {"sha": sha, "truncated": False,
+                        "tree": [{"path": "src", "mode": "040000", "type": "tree", "sha": "1" * 40}]}
+            if suffix.startswith("/git/blobs/"):
+                return copy.deepcopy(self.blobs[suffix.rsplit("/", 1)[1]])
+            raise AssertionError(path)
+        return super().request(path)
+
+    def pages(self, path, *, field=None):
+        if path == f"{self.product}/pulls/22/files":
+            return copy.deepcopy(self.files)
+        if path == f"{self.product}/issues/22/comments":
+            return copy.deepcopy(self.comments)
+        result = super().pages(path, field=field)
+        if field == "jobs":
+            result.append(copy.deepcopy(self.consumer))
+        return result
+
+
+class M3IntegratedTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.context = Context("a" * 40, 10, 2, 22)
+        self.api = M3FixtureApi(self.context)
+        policy, policy_digest = admin_policy()
+        self.identity = target(self.api, policy, self.context)
+        sandbox = load_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / sandbox.LOG).write_bytes(b"three tests passed")
+            (path / sandbox.XML).write_bytes(
+                b'<testsuite><testcase classname="suite" name="positive"/>'
+                b'<testcase classname="suite" name="negative"/>'
+                b'<testcase classname="suite" name="regression"/></testsuite>')
+            (path / "main-test-containment.json").write_text(
+                json.dumps(sandbox.receipt(path, self.identity["head_sha"],
+                                           targets=sandbox.TEST_TARGETS), sort_keys=True))
+            write_local_manifest(path, self.identity["head_sha"], self.identity["head_tree_sha"])
+            payload = read_payload(path)
+        manifest = manifest_for(payload, self.identity, self.context,
+                                policy_digest, sandbox.TEST_TARGETS)
+        self.raw = archive(payload, manifest)
+        self.api.artifact.update(digest="sha256:" + digest(self.raw), size_in_bytes=len(self.raw))
+
+    def make_review(self, review_input):
+        validator = load_pinned("session_review.py")
+        report = {"schema_version": 1, "identity": review_input["packet"]["identity"],
+                  "assurance": validator.ASSURANCE, "acknowledgement": validator.ACKNOWLEDGEMENT,
+                  "sessions": {"implementation": "fixture-implementation", "audit": "fixture-audit",
+                               "separate_context_attested": True},
+                  "conclusion": "approved", "blocking_findings": [], "limitations": [],
+                  "requirements": [{"candidate_key": row["candidate_key"],
+                                    "analysis": "Synthetic requirement-specific semantic analysis for the fixture.",
+                                    "sources": [{"path": "head/src/check.py", "start_line": 1,
+                                                 "end_line": 1, "sha256": digest(b"new")}],
+                                    "controls": [{"kind": kind, "test_case_id": "suite::" + kind,
+                                                  "rationale": "Synthetic distinct control rationale for fixture."}
+                                                 for kind in ("positive", "negative", "regression")]}
+                                   for row in review_input["packet"]["requirements"]]}
+        envelope = {"schema_version": 1, "evidence": review_input["evidence"], "report": report}
+        return {"id": 50, "body": PREFIX + json.dumps(envelope), "user": dict(self.api.owner),
+                "created_at": "2026-12-14T12:07:00Z", "updated_at": "2026-12-14T12:07:00Z",
+                "url": f"https://api.github.com{self.api.product}/issues/comments/50",
+                "issue_url": f"https://api.github.com{self.api.product}/issues/22"}
+
+    def test_completed_m2_zip_to_substantive_current_review(self):
+        review_input = collect_input(self.api, self.context, 40, self.raw)
+        self.assertEqual(review_input["sources"]["head/src/check.py"], "new\n")
+        self.assertEqual(set(review_input["passed_tests"]),
+                         {"suite::positive", "suite::negative", "suite::regression"})
+        self.assertEqual(review_input["evidence"]["consumer_job_id"], 21)
+        self.api.comments = [self.make_review(review_input)]
+        policy, _ = operator_policy()
+        receipt = verify_live(self.api, review_input, policy, 50)
+        self.assertEqual(receipt["kind"], "REVIEW_VALIDATED_NOT_AUTHORIZATION")
+        self.api.comments = []
+        with self.assertRaises(ValueError):
+            verify_live(self.api, review_input, policy, 50)
+
+    def test_consumer_failure_or_stale_issue_blocks_preparation(self):
+        self.api.consumer["conclusion"] = "failure"
+        with self.assertRaises(ValueError):
+            collect_input(self.api, self.context, 40, self.raw)
+        self.api.consumer["conclusion"] = "success"
+        self.api.issue["body"] += "\n- [ ] Must validate another requirement."
+        with self.assertRaises(ValueError):
+            collect_input(self.api, self.context, 40, self.raw)
+
+    def test_owner_change_blocks_review_even_with_valid_operator_comment(self):
+        review_input = collect_input(self.api, self.context, 40, self.raw)
+        self.api.comments = [self.make_review(review_input)]
+        self.api.owner = {"id": 999, "login": "different", "type": "User"}
+        policy, _ = operator_policy()
+        with self.assertRaisesRegex(ValueError, "authorized repository owner"):
+            verify_live(self.api, review_input, policy, 50)
 
 
 if __name__ == "__main__":
