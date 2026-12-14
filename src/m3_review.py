@@ -8,6 +8,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import tempfile
 import types
 import zipfile
@@ -16,7 +17,7 @@ from pathlib import Path
 from .controller import GitHub, load_policy as load_controller_policy
 from .independent_evidence import _tree_blobs, authenticated_target
 from .m2_transport import (
-    ACTIONS_APP, ADMIN, MAX_ZIP, ROOT, Context,
+    ACTIONS_APP, ADMIN, MAX_ZIP, ROOT, SHA, Context,
     admin_policy, digest, instant, lane, live_context, positive, require,
     strict_json, target, verify_origin, verify_package,
 )
@@ -30,6 +31,13 @@ PINS = {
 }
 PREFIX = "SOLVERIT_ADMIN_REVIEW_V1\n"
 VERIFIER_JOB = "M2 verify evidence only"
+# Recovery is deliberately narrower than ordinary textual review. At the
+# worst supported shape (one commit, four changed files), one-page REST
+# fixtures exercise the full M4 integration within the unchanged 600-request
+# reader budget. No guarantee is made for extra pages, latency, or scans;
+# the real shared request/deadline limits remain authoritative.
+MAX_PROVENANCE_COMMITS = 4
+MAX_PROVENANCE_CHANGED_FILES = 4
 IDENTITY_KEYS = (
     "repository", "pull_request", "issue", "base_ref", "base_sha",
     "head_sha", "tree_sha", "merge_preview_sha", "issue_sha256",
@@ -205,6 +213,146 @@ def collect_input(api, context, artifact_id, raw):
     return result
 
 
+def provenance_enabled(policy, validator):
+    return policy.get("implementation_provenance") == {
+        "mode": "enabled", "type": validator.PROVENANCE_TYPE}
+
+
+def authenticated_implementation_provenance(api, review_input, policy):
+    """Recover Git history, never a lost conversation or third-party identity.
+
+    The caller reconstructs review_input through authenticated M2/M3 collection.
+    Only the current exact-base linear route is supported: no fork-point,
+    historical rebase, comment-supplied commits, or preview/tree substitution.
+    """
+    validator = load_pinned("session_review.py")
+    validator.validate_policy(policy)
+    require(provenance_enabled(policy, validator), "implementation provenance is disabled")
+    packet = review_input["packet"]
+    identity = packet["identity"]
+    validator.validate_identity(identity)
+    repo, pull = identity["repository"], identity["pull_request"]
+    base, head = identity["base_sha"], identity["head_sha"]
+    preview, tree = identity["merge_preview_sha"], identity["tree_sha"]
+    evidence = review_input["evidence"]
+    artifact = positive(packet["artifact_id"])
+    require(type(evidence.get("pull_number")) is int and evidence["pull_number"] == pull
+            and type(evidence.get("artifact_id")) is int and evidence["artifact_id"] == artifact
+            and isinstance(evidence.get("archive_sha256"), str)
+            and validator.DIGEST.fullmatch(evidence["archive_sha256"])
+            and packet["artifact_digest"] == "sha256:" + evidence["archive_sha256"],
+            "implementation provenance does not bind exact M2 evidence")
+    require(identity["base_ref"] == "main" and len({base, head, preview}) == 3,
+            "implementation provenance requires distinct current base, HEAD and preview")
+    prefix = f"/repos/{repo}"
+
+    def snapshot():
+        row = api.request(f"{prefix}/pulls/{pull}")
+        require(type(row) is dict, "implementation provenance PR is malformed")
+        left, right = row.get("base"), row.get("head")
+        require(type(left) is dict and type(right) is dict
+                and type(left.get("repo")) is dict and type(right.get("repo")) is dict,
+                "implementation provenance PR repositories are malformed")
+        count = row.get("commits")
+        changed = row.get("changed_files")
+        require(type(row.get("number")) is int and row["number"] == pull
+                and row.get("state") == "open" and row.get("draft") is False
+                and left["repo"].get("full_name") == repo
+                and right["repo"].get("full_name") == repo
+                and left.get("ref") == identity["base_ref"]
+                and left.get("sha") == base and right.get("sha") == head
+                and row.get("merge_commit_sha") == preview
+                and type(count) is int and 1 <= count <= MAX_PROVENANCE_COMMITS
+                and type(changed) is int and 1 <= changed <= MAX_PROVENANCE_CHANGED_FILES
+                and type(packet.get("diffs")) is dict and changed == len(packet["diffs"])
+                and (changed < MAX_PROVENANCE_CHANGED_FILES or count == 1),
+                "implementation provenance identity or supported material shape differs")
+        return count
+
+    def inventory(count):
+        rows = api.pages(f"{prefix}/pulls/{pull}/commits")
+        require(type(rows) is list and len(rows) == count
+                and all(type(row) is dict and isinstance(row.get("sha"), str)
+                        and SHA.fullmatch(row["sha"]) for row in rows),
+                "implementation provenance commit inventory is incomplete or malformed")
+        commits = [row["sha"] for row in rows]
+        require(len(set(commits)) == count and base not in commits
+                and preview not in commits and commits[-1] == head,
+                "implementation provenance commit inventory differs from exact HEAD")
+        return commits
+
+    def read_commit(sha, expected_parents=None):
+        row = api.request(f"{prefix}/git/commits/{sha}")
+        require(type(row) is dict and row.get("sha") == sha
+                and type(row.get("tree")) is dict
+                and isinstance(row["tree"].get("sha"), str)
+                and SHA.fullmatch(row["tree"]["sha"])
+                and type(row.get("parents")) is list
+                and all(type(parent) is dict and isinstance(parent.get("sha"), str)
+                        and SHA.fullmatch(parent["sha"]) for parent in row["parents"]),
+                "implementation provenance Git commit object differs")
+        parents = [parent["sha"] for parent in row["parents"]]
+        if expected_parents is not None:
+            require(parents == expected_parents,
+                    "implementation provenance is not the exact linear material chain")
+        return row["tree"]["sha"]
+
+    count = snapshot()
+    commits = inventory(count)
+    read_commit(base)
+    parent = base
+    for sha in commits:
+        material_tree = read_commit(sha, [parent])
+        parent = sha
+    require(material_tree == tree and read_commit(preview, [base, head]) == tree,
+            "implementation provenance HEAD and preview trees differ")
+    require(snapshot() == count and inventory(count) == commits,
+            "implementation provenance changed during collection")
+    return {"type": validator.PROVENANCE_TYPE, "repository": repo,
+            "pull_request": pull, "issue": identity["issue"],
+            "provenance_base_sha": base, "head_sha": head, "tree_sha": tree,
+            "commits": commits,
+            "handoff": {"artifact_id": artifact, "digest": packet["artifact_digest"]}}
+
+
+def with_provenance(api, review_input, policy):
+    # Do not trust a previously prepared packet or the operator's declaration.
+    proof = authenticated_implementation_provenance(api, review_input, policy)
+    return {**review_input, "packet": {**review_input["packet"],
+                                        "implementation_provenance": proof}}
+
+
+def prepare_provenance(api, review_input, policy):
+    """Optional evidence for prepare; ordinary textual sessions remain usable.
+
+    A failed recovery leaves no proof. Verification of a recovered declaration
+    never falls back to the textual route.
+    """
+    packet = {key: value for key, value in review_input["packet"].items()
+              if key != "implementation_provenance"}
+    clean = {**review_input, "packet": packet}
+    if not provenance_enabled(policy, load_pinned("session_review.py")):
+        return clean
+    try:
+        return with_provenance(api, clean, policy)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        print("Implementation provenance unavailable; recovered review cannot be verified.")
+        return clean
+
+
+def recovered_review(comment, validator):
+    body = comment["body"]
+    require(body.startswith(PREFIX) and len(body.encode()) <= validator.MAX_BODY,
+            "bounded M3 review envelope required")
+    envelope = strict_json(body[len(PREFIX):])
+    report = envelope.get("report")
+    require(type(report) is dict and type(report.get("sessions")) is dict,
+            "session declarations missing")
+    implementation = report["sessions"].get("implementation")
+    require(isinstance(implementation, (str, dict)), "real implementation context or provenance required")
+    return isinstance(implementation, dict)
+
+
 def select_current(comments, policy, comment_id):
     validator = load_pinned("session_review.py")
     positive(comment_id)
@@ -236,14 +384,22 @@ def verify_comment(comment, review_input, policy):
     envelope = strict_json(body[len(PREFIX):])
     require(set(envelope) == {"schema_version", "evidence", "report"}
             and type(envelope["schema_version"]) is int and envelope["schema_version"] == 1
-            and envelope["evidence"] == review_input["evidence"]
+            and validator.canonical(envelope["evidence"]) == validator.canonical(review_input["evidence"])
             and isinstance(envelope["report"], dict), "review does not bind exact M2 evidence")
     report = envelope["report"]
-    require(report.get("identity") == identity, "review identity is stale")
-    # This route does not yet authenticate lost-session Git provenance; refuse
-    # that alternative rather than synthesizing a proof.
-    require(isinstance((report.get("sessions") or {}).get("implementation"), str),
-            "real implementation context reference is required in M3")
+    require(validator.canonical(report.get("identity")) == validator.canonical(identity),
+            "review identity is stale")
+    sessions = report.get("sessions")
+    require(type(sessions) is dict, "session declarations missing")
+    implementation = sessions.get("implementation")
+    require(isinstance(implementation, (str, dict)), "real implementation context or provenance required")
+    if isinstance(implementation, dict):
+        proof = packet.get("implementation_provenance")
+        # The pinned validator supports some historical rebases. M3 retains its
+        # stricter exact identity contract and requires the entire live proof.
+        require(type(proof) is dict and type(implementation.get("github")) is dict
+                and validator.canonical(implementation["github"]) == validator.canonical(proof),
+                "recovered implementation does not match authenticated exact Git provenance")
     require(instant(comment["created_at"]) > instant(packet["certified_at"]),
             "review must be later than certified M2 evidence")
     adapted = {**comment, "body": validator.PREFIX + validator.canonical(report).decode("utf-8")}
@@ -267,8 +423,21 @@ def verify_live(api, review_input, policy, comment_id):
     require(owner.get("type") == "User" and user.get("type") == "User"
             and owner.get("id") == user.get("id") and owner.get("login") == user.get("login"),
             "review operator is no longer the authorized repository owner")
-    receipt = verify_comment(selected, review_input, policy)
+    recovered = recovered_review(selected, validator)
+    # A bounded M4 operation may not switch from textual to recovered
+    # review after the capacity admission probe.
+    if recovered and getattr(api, "capacity_depth", 0):
+        require(getattr(api, "recovered_admitted", False),
+                "recovered review requires prior M4 capacity admission")
+    verified_input = with_provenance(api, review_input, policy) if recovered else review_input
+    receipt = verify_comment(selected, verified_input, policy)
     original = validator.review_snapshot(selected, repo, pr)
+    if recovered:
+        require(with_provenance(api, review_input, policy) == verified_input,
+                "implementation provenance changed during review verification")
+    # Keep the exact comment and latest-inventory readback AFTER all additional
+    # provenance reads, not before them. This is an observation, not an atomic
+    # GitHub transaction; later edits or supersession can still race the caller.
     latest = api.request(f"{prefix}/issues/comments/{comment_id}")
     again = select_current(api.pages(f"{prefix}/issues/{pr}/comments"), policy, comment_id)
     require(validator.review_snapshot(latest, repo, pr) == original
@@ -298,8 +467,10 @@ def main():
     review_input = collect_input(api, source, args.artifact_id, raw)
     if args.mode == "prepare":
         require(args.output is not None and args.review_comment_id == 0, "invalid prepare inputs")
+        policy, _ = operator_policy()
+        prepared = prepare_provenance(api, review_input, policy)
         with args.output.open("x", encoding="utf-8") as stream:
-            json.dump(review_input, stream, ensure_ascii=False, sort_keys=True)
+            json.dump(prepared, stream, ensure_ascii=False, sort_keys=True)
         print("M3 review input created; no approval or attestation emitted.")
     else:
         require(args.output is None, "verification does not publish review content")

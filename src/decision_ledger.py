@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import hashlib
 import re
 import subprocess
+import threading
 from typing import Any
 
 from .controller import Blocked, canonical, strict_json
@@ -216,13 +218,17 @@ def apply_integration_event(state, current, event):
 class GitDecisionLedger:
     """Append-only Git ledger. A successful replay does not imply a current decision."""
 
-    def __init__(self, api: Any, *, genesis: str, minimum_head: str | None = None):
+    def __init__(self, api: Any, *, genesis: str, minimum_head: str | None = None,
+                 incremental: bool = False):
         _require(_sha(genesis), "pinned ledger genesis is required")
         _require(minimum_head is None or _sha(minimum_head), "invalid pinned history floor")
         self.minimum_head = minimum_head or genesis
         self.api = api
         self.genesis = genesis
         self.prefix = f"/repos/{ADMIN}"
+        self._incremental = incremental
+        self._replay_lock = threading.RLock()
+        self._verified_prefix = None
 
     def head(self) -> str:
         row = self.api.request(f"{self.prefix}/git/ref/heads/{REF}")
@@ -240,13 +246,26 @@ class GitDecisionLedger:
         return canonical(event)
 
     def read(self) -> tuple[str, dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
+        # Serialize cache publication, not writes or the remote CAS. Every
+        # call still observes the live ref before and after authenticated replay.
+        with self._replay_lock:
+            return self._read()
+
+    def _read(self):
         head = self.head()
         cursor = head
         events = []
         seen = set()
-        while cursor != self.genesis:
-            _require(cursor not in seen and len(events) < MAX_EVENTS,
-                     "ledger history is cyclic or exceeds its bound")
+        cached = self._verified_prefix if self._incremental else None
+        if cached is None:
+            anchor, prior_state, prior_operations = self.genesis, {}, {}
+        else:
+            # Verified prefix is instance-local and never caller-provided.
+            anchor, prior_state, prior_operations = cached
+        while cursor != anchor:
+            _require(cursor != self.genesis and cursor not in seen
+                     and len(prior_operations) + len(events) < MAX_EVENTS,
+                     "ledger history is cyclic, diverges from verified prefix or exceeds its bound")
             seen.add(cursor)
             commit = self.api.request(f"{self.prefix}/git/commits/{cursor}")
             parents = commit.get("parents")
@@ -274,9 +293,13 @@ class GitDecisionLedger:
             parent = parents[0]["sha"]
             events.append(self.decode_event(raw, parent))
             cursor = parent
-        _require(self.minimum_head in seen | {self.genesis}, "ledger is older than or diverges from pinned history floor")
-        state: dict[int, dict[str, Any]] = {}
-        operations: dict[str, dict[str, Any]] = {}
+        if cached is None:
+            _require(self.minimum_head in seen | {self.genesis},
+                     "ledger is older than or diverges from pinned history floor")
+        # Apply only the newly authenticated suffix. Never let callers mutate
+        # cached events or state, including nested reservation objects.
+        state = copy.deepcopy(prior_state)
+        operations = copy.deepcopy(prior_operations)
         for event in reversed(events):
             operation = event.get("operation")
             _require(type(operation) is str and operation not in operations,
@@ -284,6 +307,8 @@ class GitDecisionLedger:
             apply_event(state, event)
             operations[operation] = event
         _require(self.head() == head, "ledger ref changed during replay")
+        if self._incremental:
+            self._verified_prefix = (head, copy.deepcopy(state), copy.deepcopy(operations))
         return head, state, operations
 
     def append(self, event: dict[str, Any], *, require_new: bool = False,

@@ -270,3 +270,93 @@ workflows and rulesets remain unchanged. Regression tests exercise vanished
 supersession after failed persistence and restart, a lost merge ACK with
 actual invalidation, failure and lost ACK of the start, and a later failed
 observation after a completed follow-up. No operational credentials are used.
+
+## M3 — recovered implementation context
+
+When the real implementation conversation is unavailable and the pinned
+operator policy opts in to `github-implementation-provenance`, M3 prepare
+can expose `packet.implementation_provenance` in the non-authorizing input.
+The proof is derived from authenticated GitHub reads, not the review: exact
+open product PR, current base/HEAD/preview, a bounded complete ordered list
+of unique PR commits, each immutable commit's single-parent link from the
+current base, and equality of the HEAD and preview trees. Recovery supports
+1–4 commits with 1–3 changed files, or one commit with four changed files.
+The PR's changed-file count must agree with the reconstructed frozen diffs.
+Larger shapes are refused before the commit walk; the ordinary session route
+retains its existing domain. The deliberately narrow envelope addresses the
+unchanged M4 reader limit (600 REST requests, 300 seconds), not a guarantee
+of live latency or of success with extra pagination, multiple scans or
+unavailable APIs. Real budgets still fail closed. Offline integrated tests
+use the full M2/M3, signed ledger and bounded REST paths at both maximal
+shapes, and exhaust the reader during record, reconcile and pre-send
+validation without allowing reuse or a merge send. The handoff
+binds the exact already authenticated M2 artifact ID and archive digest.
+No historical fork-point, rebase transfer, merge commit in the chain or
+incomplete inventory is accepted by this route. If optional recovery is
+unavailable, prepare emits no proof; the ordinary real-session route remains
+usable.
+
+For a recovered review, the operator explicitly supplies
+`report.sessions.implementation` as an object containing
+`type: "github-implementation-provenance"`,
+`original_session_unavailable: true`, and `github` equal to the complete
+prepared proof. The real distinct audit-context reference and the operator's
+explicit separation declaration remain mandatory. M3 reconstructs the proof
+independently before and after verification, compares the complete canonical
+JSON declaration (including exact numeric types), then reads back the exact
+comment and current inventory after the last reconstruction. It refuses
+discrepancies and never substitutes a fictional conversation. Sequential REST
+reads are not atomic with GitHub; later external changes can still race. The pinned vendor validator
+still enforces all semantic-review anchors, exact passed test IDs, operator
+allowlist and non-authorizing receipt. Git proves material history and
+artifact binding, not historical conversation identity or human separation.
+
+The same-administrative-SHA M2/M3 restriction is unchanged. After an authorized
+installation of this candidate, new M2/M3 collection under that exact SHA is
+required; evidence from earlier authority stays historical, not silently
+transferred. No controller, App, ledger, integration, ruleset or activation
+pin changes here. A-003 remains open.
+
+### M4 recovered-delivery capacity and signed history (inactive candidate)
+
+A recovered review is admitted before a new durable observation, decision or
+reservation only after read-only capacity probes count the actual pages of
+comments, M2 jobs/artifacts and (for integration) checks, the material shape,
+and a cold authenticated ledger replay. A conservative forecast counts the
+repeated M2/M3 walks, additional rule/check/base reads, initial immutable
+objects and 32 extra product requests for drift. This is planning, not
+evidence: all existing material and review validation still executes. An
+admission refusal is blocking, not a positive decision or a semantic
+revocation; normal verification failures after observation retain their
+existing compensation behavior.
+
+The total 600 product / 900 ledger / 300 second policy is unchanged. Admitted
+recovery reserves at least 64 product requests (more for large comment
+inventories), 120 ledger requests and 45 seconds inside those totals for
+compensation and post-send readback. Normal work cannot consume that reserve;
+recovery cannot extend the absolute deadline or replenish either budget.
+A missed or expired reserve never authorizes a send. Exhaustion during
+compensation or readback can remain signed unknown/unresolved; there is no
+automatic retry or claim that revocation was confirmed.
+
+Each bounded service reuses only SHA-addressed immutable product tree/blob
+responses within a 192 MiB process-local bound. Blobs are hash-checked; every
+consumer still validates the object; mutable PRs, issues, refs, comments,
+runs, jobs, artifacts, checks and commit/provenance reads remain fresh.
+The signed ledger authenticates its entire history from the pinned genesis
+and floor once per service, then authenticates and applies each new signed
+suffix against the last verified head. Every read observes the live ref at
+both ends; rollback/divergence, failed signature or changed ref block; no
+state is cached across process restarts, no caller supplies a checkpoint,
+and cached state is not returned by reference. This reduces the repeated
+REST cost from multiplicative history walks to one cold replay plus new
+events and live ref reads. A very large cold history still fails admission
+within the original limits; durable checkpoint/rotation would require a
+separate reviewed protocol, not an automatic truncation.
+
+Offline tests cover the exact recovered material shapes, 201 comments,
+multi-page jobs/artifacts/checks, 16 historical signed events, pre-admission
+refusal, normal quota exhaustion, absolute ledger/deadline exhaustion and
+post-send readback uncertainty. They do not measure live GitHub latency or
+prove operational activation. All A-003 and protected-runtime prerequisites
+remain open.

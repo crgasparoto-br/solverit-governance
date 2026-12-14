@@ -1,8 +1,10 @@
+import base64
 import hashlib
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.controller import Blocked
 from src.decision_ledger import GitDecisionLedger
@@ -109,6 +111,62 @@ class SignedLedgerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             record_current(fixture.api, self.ledger, fixture.context, 40, fixture.raw, 50)
 
+
+
+    def test_incremental_signed_prefix_requires_live_ref_and_authenticated_suffix(self):
+        self.ledger.append(self.observation())
+        first = self.api.head
+        reader = SignedGitDecisionLedger(self.api, genesis=GENESIS, keys=self.keys, incremental=True)
+        head, state, operations = reader.read()
+        self.assertEqual(head, first)
+        state[22]["watermark"] = 999
+        operations.clear()
+        with patch.object(self.api, "request", wraps=self.api.request) as reads:
+            _, state, operations = reader.read()
+            self.assertEqual(reads.call_count, 2)  # two live ref observations
+        self.assertEqual(state[22]["watermark"], 11)
+        self.assertEqual(len(operations), 1)
+
+        self.ledger.append(self.decision())
+        second = self.api.head
+        with patch.object(self.api, "request", wraps=self.api.request) as reads:
+            self.assertEqual(reader.read()[1][22]["status"], "decided")
+            self.assertEqual(reads.call_count, 5)  # one new signed event + live refs
+
+        self.api.head = first
+        with self.assertRaisesRegex(Blocked, "diverges from verified prefix"):
+            reader.read()
+        self.api.head = second
+        revoke_known(self.ledger, 22, 11)
+        third = self.api.head
+        commit = self.api.objects[("commits", third)]
+        tree = self.api.objects[("trees", commit["tree"]["sha"])]
+        blob = self.api.objects[("blobs", tree["tree"][0]["sha"])]
+        content = blob["content"]
+        blob["content"] = base64.b64encode(b"tampered").decode()
+        with self.assertRaises(Blocked):
+            reader.read()
+        blob["content"] = content
+        self.assertEqual(reader.read()[1][22]["status"], "revoked")
+        # A restarted reader has no prefix and must authenticate all events.
+        restart = SignedGitDecisionLedger(self.api, genesis=GENESIS, keys=self.keys, incremental=True)
+        with patch.object(self.api, "request", wraps=self.api.request) as reads:
+            self.assertEqual(restart.read()[1][22]["status"], "revoked")
+            self.assertEqual(reads.call_count, 11)
+
+    def test_incremental_replay_does_not_publish_prefix_on_ref_change(self):
+        self.ledger.append(self.observation())
+        first = self.api.head
+        reader = SignedGitDecisionLedger(self.api, genesis=GENESIS, keys=self.keys, incremental=True)
+        reader.read()
+        self.ledger.append(self.decision())
+        second = self.api.head
+        with patch.object(reader, "head", side_effect=[second, first]):
+            with self.assertRaisesRegex(Blocked, "ref changed"):
+                reader.read()
+        with patch.object(self.api, "request", wraps=self.api.request) as reads:
+            self.assertEqual(reader.read()[1][22]["status"], "decided")
+            self.assertEqual(reads.call_count, 5)
 
 if __name__ == "__main__":
     unittest.main()

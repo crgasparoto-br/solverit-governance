@@ -9,6 +9,8 @@ from .m3_review import collect_input, operator_policy, verify_live
 from .m4_record import ObservationBlocked, decision_for, observe_current, revoke_known
 from .signed_ledger import SignedGitDecisionLedger
 from .decision_ledger import UNRESOLVED
+from .m4_backend import CapacityBlocked
+from .m4_capacity import delivery_capacity, recovery_capacity
 
 LOGGER = logging.getLogger(__name__)
 OPERATION_ERRORS = (ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError)
@@ -28,6 +30,11 @@ def snapshot(ledger, pull):
 
 def block_known(ledger, pull, watermark, reason):
     """Compensate only a previously authenticated observation, once."""
+    with recovery_capacity(None, ledger):
+        return _block_known(ledger, pull, watermark, reason)
+
+
+def _block_known(ledger, pull, watermark, reason):
     if not watermark:
         return result("BLOCKED_UNKNOWN", pull, reason=reason)
     try:
@@ -50,6 +57,16 @@ def reconcile_current(product_api, ledger: SignedGitDecisionLedger, context: Con
     decision if a compensating signed append can be read back. If the ledger
     itself is unreadable, withhold all writes and return BLOCKED_UNKNOWN.
     """
+    try:
+        with delivery_capacity(product_api, ledger, context, artifact_id, raw, "reconcile"):
+            return _reconcile_current(product_api, ledger, context, artifact_id, raw)
+    except CapacityBlocked:
+        # Early capacity refusal is not a semantic rejection or approval.
+        # No current-observed result or new decision may follow this path.
+        return result("BLOCKED_CAPACITY", context.pull_number, reason="capacity_admission_failed")
+
+
+def _reconcile_current(product_api, ledger, context, artifact_id, raw):
     require(isinstance(ledger, SignedGitDecisionLedger), "signed ledger required")
     pull = positive(context.pull_number)
     try:

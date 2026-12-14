@@ -7,14 +7,17 @@ effective ref protection before constructing an enabled runtime.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .controller import Blocked, GitHub, strict_json
+from .controller import Blocked, GitHub, canonical, strict_json
 from .decision_ledger import DIGEST, REF, SHA
 from .m2_transport import ADMIN, ROOT, admin_policy, require
 from .signed_ledger import Ed25519Events, SignedGitDecisionLedger
@@ -51,6 +54,10 @@ def load_backend(path: Path = POLICY_PATH) -> dict[str, Any]:
     return config
 
 
+class CapacityBlocked(Blocked):
+    """A capacity refusal is not evidence that a review is invalid."""
+
+
 class RequestBudget:
     """Limits count actual REST requests, including each page, not high-level calls."""
 
@@ -58,25 +65,97 @@ class RequestBudget:
         require(type(maximum) is int and maximum > 0, "invalid request budget")
         self.remaining = maximum
         self.deadline = deadline
+        self.reserve_requests = 0
+        self.reserve_seconds = 0
+        self._recovering = 0
+
+    def require_capacity(self, requests=0, seconds=0):
+        floor = 0 if self._recovering else self.reserve_requests
+        time_floor = 0 if self._recovering else self.reserve_seconds
+        if self.remaining - floor < requests:
+            raise CapacityBlocked("reconciliation API budget insufficient")
+        if time.monotonic() + seconds >= self.deadline - time_floor:
+            raise CapacityBlocked("reconciliation time budget insufficient")
 
     def consume(self):
-        if self.remaining <= 0 or time.monotonic() >= self.deadline:
-            raise Blocked("reconciliation API budget exhausted")
+        self.require_capacity(1)
         self.remaining -= 1
 
     def check_time(self):
-        if time.monotonic() >= self.deadline:
-            raise Blocked("reconciliation time budget exhausted")
+        time_floor = 0 if self._recovering else self.reserve_seconds
+        if time.monotonic() >= self.deadline - time_floor:
+            raise CapacityBlocked("reconciliation time budget exhausted")
+
+    @contextmanager
+    def holdback(self, requests, seconds):
+        prior = self.reserve_requests, self.reserve_seconds
+        self.reserve_requests = max(requests, self.reserve_requests)
+        self.reserve_seconds = max(seconds, self.reserve_seconds)
+        try:
+            yield
+        finally:
+            self.reserve_requests, self.reserve_seconds = prior
+
+    @contextmanager
+    def recovery(self):
+        # No replenishment or extension of the original absolute limits.
+        self._recovering += 1
+        try:
+            yield
+        finally:
+            self._recovering -= 1
 
 
 class BoundedApi:
     """Separate read access to evidence/product and restricted ledger writes."""
 
+    # Bounded process-local immutable Git objects. Four tree responses
+    # of up to 32 MiB plus 32 MiB decoded source (base64 expansion) fit.
+    MAX_CACHE_BYTES = 192 * 1024 * 1024
+
     def __init__(self, api, budget: RequestBudget, *, repository: str, ledger: bool = False,
-                 allow_write: bool = False):
+                 allow_write: bool = False, cache_immutable: bool = False):
         require(not allow_write or ledger, "product write is not allowed")
+        require(not cache_immutable or not ledger, "ledger uses signed replay, not product cache")
         self.api, self.budget = api, budget
         self.repository, self.ledger, self.allow_write = repository, ledger, allow_write
+        self.cache_immutable = cache_immutable
+        self._immutable = {}
+        self._cache_bytes = 0
+        self.capacity_depth = 0
+        self.recovered_admitted = False
+
+    def immutable_key(self, path):
+        if not self.cache_immutable:
+            return None
+        prefix = "/repos/" + self.repository
+        match = re.fullmatch(re.escape(prefix) + r"/git/(trees|blobs)/([0-9a-f]{40})(\?recursive=1)?", path)
+        if match is None or (match[1] == "blobs" and match[3] is not None):
+            return None
+        return match
+
+    def remember_immutable(self, path, match, value):
+        # Consumers still validate the complete object on every use.
+        # Never cache refs, commits, PR/issue/comment/run/check inventories.
+        if type(value) is not dict or value.get("sha") != match[2]:
+            return
+        if match[1] == "trees":
+            if value.get("truncated") is not False or type(value.get("tree")) is not list:
+                return
+        else:
+            try:
+                if value.get("encoding") != "base64" or type(value.get("size")) is not int:
+                    return
+                raw = base64.b64decode(value["content"].replace("\n", ""), validate=True)
+                if len(raw) != value["size"] or hashlib.sha1(
+                        b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest() != match[2]:
+                    return
+            except (KeyError, AttributeError, ValueError, TypeError, binascii.Error):
+                return
+        encoded = canonical(value)
+        if self._cache_bytes + len(encoded) <= self.MAX_CACHE_BYTES:
+            self._immutable[path] = encoded
+            self._cache_bytes += len(encoded)
 
     def request(self, path, *, method="GET", data=None):
         prefix = "/repos/" + ADMIN
@@ -96,9 +175,18 @@ class BoundedApi:
             valid = (method == "GET" and data is None and
                      (bare == product or bare.startswith(product + "/") or bare.startswith(prefix + "/")))
         require(bool(valid) and ".." not in bare.split("/"), "request outside reconciliation boundary")
+        key = self.immutable_key(path) if method == "GET" and data is None else None
+        if key is not None and path in self._immutable:
+            self.budget.check_time()
+            value = json.loads(self._immutable[path])
+            self.budget.check_time()
+            return value
         self.budget.consume()
         result = self.api.request(path, method=method, data=data)
         self.budget.check_time()
+        if key is not None:
+            self.remember_immutable(path, key, result)
+            self.budget.check_time()
         return result
 
     def pages(self, path, *, field=None):
@@ -111,7 +199,7 @@ def open_reader(api, config, *, deadline: float) -> SignedGitDecisionLedger:
     bounded = BoundedApi(api, RequestBudget(config["limits"]["ledger_requests"], deadline),
                          repository=ADMIN, ledger=True)
     return SignedGitDecisionLedger(bounded, genesis=config["genesis"],
-                                   minimum_head=config["minimum_head"], keys=keys)
+                                   minimum_head=config["minimum_head"], keys=keys, incremental=True)
 
 
 def open_candidate_service(product_api, ledger_api, config, *, private_key: Path):
@@ -126,13 +214,13 @@ def open_candidate_service(product_api, ledger_api, config, *, private_key: Path
     limits = config["limits"]
     deadline = time.monotonic() + limits["seconds"]
     reader = BoundedApi(product_api, RequestBudget(limits["product_requests"], deadline),
-                        repository=policy["repository"])
+                        repository=policy["repository"], cache_immutable=True)
     writer = BoundedApi(ledger_api, RequestBudget(limits["ledger_requests"], deadline),
                         repository=ADMIN, ledger=True, allow_write=True)
     keys = Ed25519Events(bytes.fromhex(config["public_key_der_hex"]),
                          config["public_key_sha256"], private_key)
     ledger = SignedGitDecisionLedger(writer, genesis=config["genesis"],
-                                     minimum_head=config["minimum_head"], keys=keys)
+                                     minimum_head=config["minimum_head"], keys=keys, incremental=True)
     return reader, ledger
 
 
