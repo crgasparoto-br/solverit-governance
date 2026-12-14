@@ -46,7 +46,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(api.check_writes, 0)
         self.assertEqual(invoke("integrate", 22, f.context.run_id, f.context.attempt, 40, 50)["state"],
                          "MERGE_CONFIRMED")
-        self.assertEqual(invoke("recover", 22)["state"], "NO_UNRESOLVED_ATTEMPT")
+        self.assertEqual(invoke("recover", 22)["state"], "MERGE_CONFIRMED")
+        self.assertEqual(invoke("scan")["results"], [])
         self.assertEqual(api.merge_sends, 1)
 
     def test_effect_roles_reject_cross_role_write(self):

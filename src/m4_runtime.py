@@ -198,7 +198,7 @@ def prior_delivery(decision, current_sha, pull):
 def reconcile_one(product, ledger, current_sha, pull, archive_loader):
     _head, states, _ops = ledger.read()
     state = states.get(pull, {})
-    if (state.get("integration") or {}).get("state") in UNRESOLVED:
+    if (state.get("integration") or {}).get("state") in UNRESOLVED | {"merge_confirmed"}:
         return reconcile_sent(product, ledger, pull)
     if state.get("status") != "decided":
         return {"state": "NO_CURRENT_DECISION", "pull_request": pull}
@@ -221,9 +221,18 @@ def dispatch(product, rules_api, checks, merger, ledger, integration, current_sh
     if mode == "scan":
         require(pull == run == attempt == artifact == comment == 0, "scan does not accept a delivery")
         _, states, _ = ledger.read()
-        pending = [number for number, state in sorted(states.items())
-                   if state.get("status") == "decided" or
-                   (state.get("integration") or {}).get("state") in UNRESOLVED]
+        # Include a mandatory later observation of confirmed integrations.
+        # Completed follow-ups/invalidation markers are historical, not an
+        # ever-growing active backlog. Explicit recovery can inspect them again.
+        pending = []
+        for number, state in sorted(states.items()):
+            integration_state = state.get("integration") or {}
+            if (state.get("status") == "decided"
+                    or integration_state.get("state") in UNRESOLVED
+                    or (integration_state.get("state") == "merge_confirmed"
+                        and not integration_state.get("review_followup")
+                        and not integration_state.get("invalidation"))):
+                pending.append(number)
         require(type(maximum) is int and 1 <= maximum <= 20 and len(pending) <= maximum,
                 "scheduled reconciliation inventory exceeds its limit")
         return {"state": "SCAN_OBSERVED", "results": [

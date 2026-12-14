@@ -9,6 +9,7 @@ from src.m4_integration import (
     REPO, TECHNICAL, execute_candidate, load_integration, reconcile_sent, rule_digest,
 )
 from src.m4_record import event
+from src.m4_runtime import dispatch
 import test_m4_reconcile as fixtures
 
 
@@ -268,6 +269,121 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.api.merge_sends, 1)
         self.assertEqual(self.state()["status"], "revoked")
         self.assertEqual(self.state()["integration"]["invalidation"]["kind"], "revoke")
+
+    def scan(self):
+        f = self.fixture
+        return dispatch(self.api, self.api, None, None, self.ledger, self.policy,
+                        f.context.admin_sha, "scan", 0, 0, 0, 0, 0, lambda _: f.raw)
+
+    def test_deleted_review_during_successful_send_is_observed_from_rest(self):
+        self.api.on_merge_send = lambda: self.fixture.api.comments.clear()
+        result = self.execute()
+        self.assertEqual(result["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(result["review_state"], "INVALIDATED")
+        self.assertEqual(self.state()["status"], "revoked")
+        invalidation = self.state()["integration"]["invalidation"]
+        self.assertEqual(invalidation["kind"], "review_invalidated")
+        self.assertEqual(invalidation["reason"], "review_missing")
+        self.assertEqual(invalidation["observed_comment_id"], 0)
+        self.assertEqual(self.scan()["results"], [])
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_deleted_review_during_uncertain_send_is_preserved_without_retry(self):
+        self.api.merge_mode = "unknown_no_effect"
+        self.api.on_merge_send = lambda: self.fixture.api.comments.clear()
+        result = self.execute()
+        self.assertEqual(result["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(result["review_state"], "INVALIDATED")
+        self.assertEqual(self.state()["status"], "invalidation_pending")
+        self.assertEqual(self.state()["integration"]["invalidation"]["reason"], "review_missing")
+        before = self.base.git.writes
+        later = self.scan()["results"][0]
+        self.assertEqual(later["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(later["review_state"], "INVALIDATED")
+        self.assertEqual(self.base.git.writes, before)
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_edited_review_during_send_is_observed_from_rest(self):
+        def edit():
+            row = self.fixture.api.comments[0]
+            row["body"] += " edited"
+            row["updated_at"] = "2026-12-14T12:08:00Z"
+        self.api.on_merge_send = edit
+        result = self.execute()
+        self.assertEqual(result["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        invalidation = self.state()["integration"]["invalidation"]
+        self.assertEqual(invalidation["reason"], "review_modified")
+        self.assertEqual(invalidation["observed_comment_id"], 50)
+        self.assertNotEqual(invalidation["observed_review_sha256"],
+                            self.state()["integration"]["decision"]["review_sha256"])
+
+    def test_newer_review_during_send_preserves_watermark_after_deletion(self):
+        def supersede():
+            row = self.fixture.api.comments[0]
+            self.fixture.api.comments.append({**row, "id": 51,
+                "url": row["url"].replace("/50", "/51")})
+        self.api.on_merge_send = supersede
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.fixture.api.comments.pop()
+        self.assertEqual(reconcile_sent(self.api, self.ledger, 22)["review_state"], "INVALIDATED")
+        self.assertEqual(self.state()["watermark"], 51)
+        self.assertEqual(self.state()["integration"]["invalidation"]["reason"], "review_superseded")
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_scan_detects_review_deleted_after_confirmed_merge(self):
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED")
+        self.fixture.api.comments.clear()
+        result = self.scan()["results"][0]
+        self.assertEqual(result["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(self.state()["integration"]["invalidation"]["reason"], "review_missing")
+        self.assertEqual(self.state()["status"], "revoked")
+        self.assertEqual(self.scan()["results"], [])
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_unchanged_review_followup_is_bounded_and_explicit_recovery_still_inspects(self):
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED")
+        first = self.scan()["results"][0]
+        self.assertEqual(first["review_state"], "UNCHANGED_OBSERVED")
+        self.assertEqual(self.state()["integration"]["review_followup"]["kind"], "review_followup")
+        self.assertEqual(self.scan()["results"], [])
+        self.fixture.api.comments.clear()
+        later = reconcile_sent(self.api, self.ledger, 22)
+        self.assertEqual(later["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_review_api_failure_during_send_is_unknown_not_clean_or_revoked(self):
+        pages = self.api.pages
+
+        def unavailable(path, *, field=None):
+            if path.endswith("/issues/22/comments"):
+                raise OSError("review inventory unavailable")
+            return pages(path, field=field)
+
+        self.api.on_merge_send = lambda: setattr(self.api, "pages", unavailable)
+        result = self.execute()
+        self.assertEqual(result["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(result["review_state"], "UNKNOWN")
+        self.assertEqual(self.state()["integration"]["state"], "sending")
+        self.assertNotIn("invalidation", self.state()["integration"])
+        self.api.pages = pages
+        self.fixture.api.comments.clear()
+        later = self.scan()["results"][0]
+        self.assertEqual(later["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_uncertain_invalidation_write_never_becomes_clean_success(self):
+        def invalidate_without_ack():
+            self.fixture.api.comments.clear()
+            self.base.git.fail_before_write = True
+        self.api.on_merge_send = invalidate_without_ack
+        result = self.execute()
+        self.assertEqual(result["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(result["review_state"], "UNKNOWN")
+        self.assertEqual(self.state()["integration"]["state"], "sending")
+        self.assertNotIn("invalidation", self.state()["integration"])
+        self.base.git.fail_before_write = False
+        self.assertEqual(self.scan()["results"][0]["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(self.api.merge_sends, 1)
 
     def test_uncertain_send_fence_never_sends_and_remains_unresolved(self):
         append = self.ledger.append

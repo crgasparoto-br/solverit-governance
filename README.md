@@ -216,3 +216,30 @@ Record the actual positive/negative pilot results in the acceptance matrix;
 no fabricated raw evidence or automatically generated audit is permitted.
 This semantic/pilot requirement is still open. No assertion of operational
 readiness is made by offline CI.
+
+## A-001 delta: actual post-send review observation
+
+The post-send reconciliation reads the actual bounded GitHub comment inventory,
+exact review and operator, rather than expecting another worker to insert a
+ledger event. The consumed decision's exact comment ID and SHA-256 are the
+comparison subject even after the PR closes. Observed deletion, editing,
+supersession or operator change appends a signed reservation-specific
+`review_invalidated` event (identifiers and digest only), preserving the
+watermark and the first invalidation. It is also checked when the merge
+response is uncertain. A successful exact merge with such an event is
+reported with the invalidation, not as clean success. Unreadable API or
+unconfirmed persistence is UNKNOWN, not proof of deletion or validity; it
+keeps the unresolved send or follow-up available for later readback without
+another merge request.
+
+After confirmation, the next bounded scan includes the integration until
+one later review observation has been durably recorded or invalidation is
+known. An unchanged `review_followup` event completes that finite follow-up;
+explicit recover/reconcile can inspect historical integrations again. This
+avoids retaining every completed PR in the active scan inventory. It does
+not provide indefinite automatic monitoring of historical merges, or detect
+changes erased before observation. The external merge and GitHub review
+API remain non-transactional; no atomic cancellation is claimed. Tests
+mutate the actual REST fixture comments, including after a successful merge,
+a lost response, an unavailable API, and an unconfirmed ledger write. No
+operational pin, secret, ruleset or activation was changed.

@@ -49,6 +49,9 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         "send_started": {"reservation_operation"},
         "merge_confirmed": {"reservation_operation", "merge_sha"},
         "aborted_before_send": {"reservation_operation"},
+        "review_invalidated": {"reservation_operation", "reason", "observed_comment_id",
+                               "observed_review_sha256"},
+        "review_followup": {"reservation_operation", "review_sha256"},
     }
     locator = {"admin_sha", "evidence_run", "evidence_attempt", "artifact_id"}
     delivery = locator if kind == "decision" and locator & set(event) else set()
@@ -97,11 +100,11 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         current["decision"] = None
         current["status"] = "revoked"
     current["watermark"] = comment
-    if attempt.get("state") == "sending" and kind in {"observe", "revoke"}:
-        # The send fence already won. Keep the new observation durably, but
-        # do not claim it canceled an external request that may be in flight.
-        attempt["invalidation"] = event.copy()
-        current["status"] = "invalidation_pending"
+    if attempt.get("state") in {"sending", "merge_confirmed"} and kind in {"observe", "revoke"}:
+        # Preserve the first invalidation, including after confirmed integration.
+        # This is historical evidence, not cancellation of an external request.
+        attempt.setdefault("invalidation", event.copy())
+        current["status"] = ("invalidation_pending" if attempt["state"] == "sending" else "revoked")
 
 
 def apply_integration_event(state, current, event):
@@ -128,10 +131,33 @@ def apply_integration_event(state, current, event):
         return
     attempt = current.get("integration") or {}
     reservation = attempt.get("reservation") or {}
-    _require(attempt.get("state") in UNRESOLVED
-             and event["comment_id"] == reservation.get("comment_id")
+    _require(event["comment_id"] == reservation.get("comment_id")
              and event["reservation_operation"] == reservation.get("operation"),
-             "integration resolution does not match an unresolved reservation")
+             "integration event does not match the exact reservation")
+    if kind == "review_invalidated":
+        _require(attempt.get("state") in {"sending", "merge_confirmed"}
+                 and not attempt.get("invalidation"), "integration already invalidated or not sent")
+        reason, observed, digest = (event["reason"], event["observed_comment_id"],
+                                    event["observed_review_sha256"])
+        _require(type(observed) is int and observed >= 0
+                 and ((reason in {"review_missing", "operator_changed"} and observed == 0 and digest is None)
+                      or (reason == "review_modified" and observed == event["comment_id"] and _digest(digest))
+                      or (reason == "review_superseded" and observed > event["comment_id"] and _digest(digest))),
+                 "invalid post-send review observation")
+        attempt["invalidation"] = event.copy()
+        current["watermark"] = max(current["watermark"], event["comment_id"], observed)
+        current["decision"] = None
+        current["status"] = ("invalidation_pending" if attempt["state"] == "sending" else "revoked")
+        return
+    if kind == "review_followup":
+        _require(attempt.get("state") == "merge_confirmed" and not attempt.get("invalidation")
+                 and not attempt.get("review_followup")
+                 and _digest(event["review_sha256"])
+                 and event["review_sha256"] == attempt["decision"]["review_sha256"],
+                 "follow-up must bind the confirmed integration's unchanged review")
+        attempt["review_followup"] = event.copy()
+        return
+    _require(attempt.get("state") in UNRESOLVED, "integration is not unresolved")
     if kind == "send_started":
         _require(attempt["state"] == "reserved"
                  and current["status"] == "consumed"
