@@ -1,0 +1,179 @@
+name: Reconcile SolverIT independent approval
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: "Exact Solverskills PR number; 0 performs bounded reconciliation"
+        required: false
+        default: "0"
+        type: string
+      controller_update_pr_number:
+        description: "Administrative controller PR number; 0 evaluates Solverskills"
+        required: false
+        default: "0"
+        type: string
+      authorize_controller_update:
+        description: "Explicitly authorize the exact reviewed controller update"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solverit-approval-reconciliation
+  cancel-in-progress: false
+
+jobs:
+  reject-unauthorized-dispatch:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref != 'refs/heads/main' || github.actor_id != '255721831')
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Reject untrusted dispatch context
+        run: |
+          echo "::error::Dispatch must originate from protected main and the authorized operator."
+          exit 1
+
+  reconcile:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.actor_id == '255721831' &&
+        inputs.controller_update_pr_number == '0'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: approval-authority
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout immutable workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check external activation gates
+        id: activation
+        env:
+          APP_ID: ${{ vars.APP_ID }}
+          AUTHORITY_ENABLED: ${{ vars.AUTHORITY_ENABLED }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: python src/controller.py --preflight
+      - name: Report inactive controller
+        if: steps.activation.outputs.active != 'true'
+        run: echo "::notice::Approval authority is inactive; no installation token or check was created."
+      - name: Checkout pinned trusted verifier
+        if: steps.activation.outputs.active == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: crgasparoto-br/solverskills
+          ref: 3d33ec49e9a9b0028831a535e22614575cbfb5a3
+          path: trusted/solverskills
+          persist-credentials: false
+      - name: Set up Python
+        if: steps.activation.outputs.active == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pinned trusted verifier dependencies
+        if: steps.activation.outputs.active == 'true'
+        run: >-
+          python -m pip install --require-hashes
+          -r trusted/solverskills/requirements.lock.txt
+          -r trusted/solverskills/entregar-issue/requirements-dev.lock.txt
+          -r trusted/solverskills/auditar-issue/requirements-dev.lock.txt
+      - name: Mint short-lived, repository-scoped GitHub App token
+        if: steps.activation.outputs.active == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: crgasparoto-br
+          repositories: solverskills
+          permission-actions: read
+          permission-checks: write
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+      - name: Evaluate exact target without executing candidate code
+        if: steps.activation.outputs.active == 'true'
+        env:
+          APP_ID: ${{ vars.APP_ID }}
+          APP_INSTALLATION_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          PULL_NUMBER: ${{ inputs.pull_number || '0' }}
+        run: >-
+          python src/controller.py
+          --trusted-root trusted/solverskills
+          --pull-number "$PULL_NUMBER"
+
+  authorize-controller-update:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '255721831' &&
+      inputs.controller_update_pr_number != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: approval-authority
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout immutable workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Mint short-lived administrative-repository App token
+        id: update-app-token
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: crgasparoto-br
+          repositories: solverit-governance
+          permission-checks: write
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+      - name: Authorize exact controller update from trusted base only
+        env:
+          AUTHORIZE_CONTROLLER_UPDATE: ${{ inputs.authorize_controller_update }}
+          APP_ID: ${{ vars.APP_ID }}
+          APP_INSTALLATION_TOKEN: ${{ steps.update-app-token.outputs.token }}
+          GITHUB_ACTOR_ID: ${{ github.actor_id }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+          CONTROLLER_UPDATE_PR_NUMBER: ${{ inputs.controller_update_pr_number }}
+        run: >-
+          python src/controller.py
+          --authorize-controller-update
+          --controller-update-pr-number "$CONTROLLER_UPDATE_PR_NUMBER"
