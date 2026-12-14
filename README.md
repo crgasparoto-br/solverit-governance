@@ -278,8 +278,18 @@ operator policy opts in to `github-implementation-provenance`, M3 prepare
 can expose `packet.implementation_provenance` in the non-authorizing input.
 The proof is derived from authenticated GitHub reads, not the review: exact
 open product PR, current base/HEAD/preview, a bounded complete ordered list
-of 1–100 unique PR commits, each immutable commit's single-parent link from
-the current base, and equality of the HEAD and preview trees. The handoff
+of unique PR commits, each immutable commit's single-parent link from the
+current base, and equality of the HEAD and preview trees. Recovery supports
+1–4 commits with 1–3 changed files, or one commit with four changed files.
+The PR's changed-file count must agree with the reconstructed frozen diffs.
+Larger shapes are refused before the commit walk; the ordinary session route
+retains its existing domain. The deliberately narrow envelope addresses the
+unchanged M4 reader limit (600 REST requests, 300 seconds), not a guarantee
+of live latency or of success with extra pagination, multiple scans or
+unavailable APIs. Real budgets still fail closed. Offline integrated tests
+use the full M2/M3, signed ledger and bounded REST paths at both maximal
+shapes, and exhaust the reader during record, reconcile and pre-send
+validation without allowing reuse or a merge send. The handoff
 binds the exact already authenticated M2 artifact ID and archive digest.
 No historical fork-point, rebase transfer, merge commit in the chain or
 incomplete inventory is accepted by this route. If optional recovery is
@@ -292,8 +302,11 @@ For a recovered review, the operator explicitly supplies
 `original_session_unavailable: true`, and `github` equal to the complete
 prepared proof. The real distinct audit-context reference and the operator's
 explicit separation declaration remain mandatory. M3 reconstructs the proof
-independently before and after verification, refuses any discrepancy, and
-never substitutes a fictional conversation. The pinned vendor validator
+independently before and after verification, compares the complete canonical
+JSON declaration (including exact numeric types), then reads back the exact
+comment and current inventory after the last reconstruction. It refuses
+discrepancies and never substitutes a fictional conversation. Sequential REST
+reads are not atomic with GitHub; later external changes can still race. The pinned vendor validator
 still enforces all semantic-review anchors, exact passed test IDs, operator
 allowlist and non-authorizing receipt. Git proves material history and
 artifact binding, not historical conversation identity or human separation.

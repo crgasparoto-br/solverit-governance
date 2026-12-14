@@ -23,7 +23,8 @@ class M3ReviewTests(unittest.TestCase):
         self.origin = {"run_id": 10, "run_attempt": 1, "job_id": 11, "check_id": 12,
                        "consumer_job_id": 13, "consumer_check_id": 14, "artifact_id": 15,
                        "archive_sha256": "f" * 64, "certified_at": "2026-12-14T12:00:00Z"}
-        self.input = build_input(self.identity, self.issue, self.files, {}, self.passed,
+        self.input = build_input(self.identity, self.issue, self.files,
+                                 {"src/check.py": "fixture diff"}, self.passed,
                                  self.origin, Context("1" * 40, 10, 1, 22), "2" * 64, operator_sha)
         validator = load_pinned("session_review.py")
         self.report = {
@@ -104,6 +105,7 @@ class M3ReviewTests(unittest.TestCase):
         class API:
             def __init__(self):
                 self.pr = {"number": 22, "state": "open", "draft": False, "commits": 2,
+                           "changed_files": 1,
                            "base": {"ref": "main", "sha": base, "repo": {"full_name": repo}},
                            "head": {"sha": head, "repo": {"full_name": repo}},
                            "merge_commit_sha": preview}
@@ -117,6 +119,8 @@ class M3ReviewTests(unittest.TestCase):
                 self.inventory_reads = 0
                 self.drift_after = None
                 self.edit_comment = False
+                self.during_final_provenance = None
+                self.newer = None
             def request(self, path, *, method="GET", data=None):
                 assert method == "GET" and data is None
                 self.reads.append(path)
@@ -125,6 +129,8 @@ class M3ReviewTests(unittest.TestCase):
                 if path == f"{prefix}/pulls/22":
                     return copy.deepcopy(self.pr)
                 if path == f"{prefix}/issues/comments/20":
+                    if self.comment is None:
+                        raise ValueError("fixture comment missing")
                     row = copy.deepcopy(self.comment)
                     if self.edit_comment:
                         row["updated_at"] = "2026-12-14T12:03:00Z"
@@ -135,9 +141,12 @@ class M3ReviewTests(unittest.TestCase):
                 assert field is None
                 self.reads.append(path)
                 if path == f"{prefix}/issues/22/comments":
-                    return [copy.deepcopy(self.comment)]
+                    return copy.deepcopy([row for row in (self.comment, self.newer)
+                                          if row is not None])
                 assert path == f"{prefix}/pulls/22/commits"
                 self.inventory_reads += 1
+                if self.inventory_reads == 3 and self.during_final_provenance:
+                    self.during_final_provenance(self)
                 rows = self.commits
                 if self.drift_after is not None and self.inventory_reads > self.drift_after:
                     rows = rows[:-1]
@@ -184,7 +193,10 @@ class M3ReviewTests(unittest.TestCase):
             "malformed": lambda a: a.commits[0].update(sha="invalid"),
             "wrong-count": lambda a: a.pr.update(commits=3),
             "boolean-count": lambda a: a.pr.update(commits=True),
-            "oversize-count": lambda a: a.pr.update(commits=101),
+            "oversize-count": lambda a: a.pr.update(commits=5),
+            "changed-files-mismatch": lambda a: a.pr.update(changed_files=2),
+            "boolean-changed-files": lambda a: a.pr.update(changed_files=True),
+            "oversize-files": lambda a: a.pr.update(changed_files=5),
             "wrong-PR": lambda a: a.pr.update(number=23),
             "draft": lambda a: a.pr.update(draft=True),
             "closed": lambda a: a.pr.update(state="closed"),
@@ -284,6 +296,57 @@ class M3ReviewTests(unittest.TestCase):
         envelope["evidence"]["run_attempt"] = 2
         with self.assertRaises(ValueError):
             verify_live(self.recovery_api(self.body(envelope)), self.input, self.policy, 20)
+
+    def test_review_changed_during_final_provenance_is_not_returned(self):
+        proof = authenticated_implementation_provenance(self.recovery_api(), self.input, self.policy)
+        comment = self.body(self.recovered_envelope(proof))
+        for change in ("edit", "delete", "supersede"):
+            with self.subTest(change=change):
+                api = self.recovery_api(comment)
+                def mutate(a):
+                    if change == "edit":
+                        a.comment = {**a.comment, "updated_at": "2026-12-14T12:03:00Z"}
+                    elif change == "delete":
+                        a.comment = None
+                    else:
+                        a.newer = {**a.comment, "id": 21, "body": PREFIX + "{}"}
+                api.during_final_provenance = mutate
+                with self.assertRaises(ValueError):
+                    verify_live(api, self.input, self.policy, 20)
+                self.assertEqual(api.inventory_reads, 4)
+
+    def test_recovered_requires_exact_json_numeric_types(self):
+        proof = authenticated_implementation_provenance(self.recovery_api(), self.input, self.policy)
+        for field in ("pull_request", "issue", "artifact_id"):
+            envelope = self.recovered_envelope(proof)
+            declared = envelope["report"]["sessions"]["implementation"]["github"]
+            location = declared["handoff"] if field == "artifact_id" else declared
+            location[field] = float(location[field])
+            # Python mapping equality used to accept these equivalent numbers.
+            self.assertEqual(declared, proof)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_live(self.recovery_api(self.body(envelope)), self.input, self.policy, 20)
+        for field in ("pull_number", "artifact_id", "run_attempt"):
+            envelope = self.recovered_envelope(proof)
+            envelope["evidence"][field] = float(envelope["evidence"][field])
+            with self.subTest(evidence=field), self.assertRaises(ValueError):
+                verify_live(self.recovery_api(self.body(envelope)), self.input, self.policy, 20)
+
+    def test_recovery_shape_limit_and_stale_prepare_proof(self):
+        api = self.recovery_api()
+        prepared = prepare_provenance(api, self.input, self.policy)
+        api.commits.clear()
+        self.assertNotIn("implementation_provenance",
+                         prepare_provenance(api, prepared, self.policy)["packet"])
+        api = self.recovery_api()
+        four_files = copy.deepcopy(self.input)
+        four_files["packet"]["diffs"] = {str(i): "fixture diff" for i in range(4)}
+        api.pr["changed_files"] = 4
+        # Two commits plus four changed files are deliberately outside the
+        # recovered route's M4-compatible shape; no object walk should begin.
+        with self.assertRaisesRegex(ValueError, "supported material shape"):
+            authenticated_implementation_provenance(api, four_files, self.policy)
+        self.assertFalse(any("/git/commits/" in p for p in api.reads))
 
     def test_explicit_comment_cannot_fall_back_when_absent_edited_or_superseded(self):
         current = self.body()

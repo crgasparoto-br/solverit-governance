@@ -1,4 +1,5 @@
 import copy
+import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +9,10 @@ from src.controller import Blocked, CHECK_NAME
 from src.m4_integration import (
     REPO, TECHNICAL, execute_candidate, load_integration, reconcile_sent, rule_digest,
 )
-from src.m4_record import event
+from src.m3_review import PREFIX, collect_input, operator_policy, prepare_provenance, verify_live
+from src.m4_backend import load_backend, open_candidate_service
+from src.m4_record import event, record_current
+from src.m4_reconcile import reconcile_current
 from src.m4_runtime import dispatch
 import test_m4_reconcile as fixtures
 
@@ -541,6 +545,131 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.api.check_writes, 0)
         self.assertEqual(self.api.merge_sends, 0)
 
+
+
+class RecoveredIntegrationTests(unittest.TestCase):
+    """Real M2 ZIP, M3, bounded REST reader/writer, signed M4 and effect simulation."""
+
+    def delivery(self, commits=1, changed_files=4):
+        base = fixtures.M4ReconciliationTests("test_current_decision_is_revalidated_without_writing_a_new_one")
+        base.setup_ledger()
+        self.addCleanup(base.doCleanups)
+        f = fixtures.transport_fixture.M3IntegratedTransportTests("test_completed_m2_zip_to_substantive_current_review")
+        f.build_transport((commits, changed_files))
+        api = IntegrationApi(f.api, f.identity)
+        config = load_backend()
+        config.update(enabled=True, genesis=fixtures.git_fixture.GENESIS,
+                      minimum_head=fixtures.git_fixture.GENESIS,
+                      public_key_der_hex=base.der.hex(), public_key_sha256=base.pin,
+                      writer_app_id=111, writer_installation_id=222, writer_ruleset_id=333)
+
+        def service(product_limit=None):
+            candidate = copy.deepcopy(config)
+            if product_limit is not None:
+                candidate["limits"]["product_requests"] = product_limit
+            return open_candidate_service(fixtures.PagedProduct(api), base.git,
+                                          candidate, private_key=base.private)
+
+        reader, _ = service()
+        operator, _ = operator_policy()
+        review_input = collect_input(reader, f.context, 40, f.raw)
+        prepared = prepare_provenance(reader, review_input, operator)
+        proof = prepared["packet"]["implementation_provenance"]
+        self.assertEqual(len(proof["commits"]), commits)
+        self.assertEqual(len(prepared["packet"]["diffs"]), changed_files)
+        comment = f.make_review(prepared)
+        envelope = json.loads(comment["body"][len(PREFIX):])
+        envelope["report"]["sessions"].update(
+            implementation={"type": "github-implementation-provenance",
+                            "original_session_unavailable": True, "github": proof},
+            audit="https://chatgpt.com/c/fixture-independent-review")
+        comment["body"] = PREFIX + json.dumps(envelope)
+        f.api.comments = [comment]
+        self.assertEqual(verify_live(reader, review_input, operator, 50)["kind"],
+                         "REVIEW_VALIDATED_NOT_AUTHORIZATION")
+        return base, f, api, service, config
+
+    def record(self, f, service):
+        reader, writer = service()
+        result = record_current(reader, writer, f.context, 40, f.raw, 50)
+        self.assertEqual(result["kind"], "M4_LEDGER_RECORD_NOT_AUTHORIZATION")
+        return reader, writer
+
+    def test_recovered_material_shape_boundaries_fit_real_m4_budgets(self):
+        # Both maximal shapes of the recovered route: the product PR's four
+        # changed files / one commit, and four commits / three changed files.
+        for commits, changed in ((1, 4), (4, 3)):
+            with self.subTest(commits=commits, changed_files=changed):
+                base, f, api, service, config = self.delivery(commits, changed)
+                reader, writer = self.record(f, service)
+                usage = {"record": config["limits"]["product_requests"] - reader.budget.remaining}
+                self.assertGreater(reader.budget.remaining, 0)
+                self.assertGreater(writer.api.budget.remaining, 0)
+                reader, writer = service()
+                before = base.git.writes
+                outcome = reconcile_current(reader, writer, f.context, 40, f.raw)
+                self.assertEqual(outcome["state"], "CURRENT_OBSERVED")
+                self.assertEqual(base.git.writes, before)
+                usage["reconcile"] = config["limits"]["product_requests"] - reader.budget.remaining
+                self.assertGreater(reader.budget.remaining, 0)
+                self.assertGreater(writer.api.budget.remaining, 0)
+                reader, writer = service()
+                outcome = execute_candidate(reader, reader, api, api, writer, api.policy(),
+                                            f.context, 40, f.raw, 50)
+                self.assertEqual(outcome["state"], "MERGE_CONFIRMED")
+                self.assertEqual(api.merge_sends, 1)
+                self.assertEqual(base.ledger.read()[1][22]["status"], "consumed")
+                usage["integrate"] = config["limits"]["product_requests"] - reader.budget.remaining
+                self.assertGreater(reader.budget.remaining, 0)
+                self.assertGreater(writer.api.budget.remaining, 0)
+                print(f"RECOVERED_M4_BUDGET commits={commits} files={changed} product={usage} "
+                      f"ledger_integrate_used={config['limits']['ledger_requests'] - writer.api.budget.remaining}")
+
+    def test_recovered_budget_exhaustion_after_observation_revokes_without_reuse(self):
+        base, f, api, service, _ = self.delivery()
+        reader, writer = service(50)
+        with self.assertRaisesRegex(Blocked, "decision recording blocked"):
+            record_current(reader, writer, f.context, 40, f.raw, 50)
+        self.assertEqual(reader.budget.remaining, 0)
+        self.assertEqual(base.ledger.read()[1][22]["status"], "revoked")
+        reader, writer = service()
+        with self.assertRaises(ValueError):
+            record_current(reader, writer, f.context, 40, f.raw, 50)
+        self.assertEqual(api.merge_sends, 0)
+        self.assertEqual(api.check_writes, 0)
+
+    def test_recovered_reconciliation_budget_exhaustion_revokes_current_decision(self):
+        base, f, api, service, _ = self.delivery()
+        self.record(f, service)
+        reader, writer = service(50)
+        outcome = reconcile_current(reader, writer, f.context, 40, f.raw)
+        self.assertEqual(outcome["state"], "REVOKED")
+        self.assertEqual(reader.budget.remaining, 0)
+        self.assertEqual(base.ledger.read()[1][22]["status"], "revoked")
+        reader, writer = service()
+        outcome = reconcile_current(reader, writer, f.context, 40, f.raw)
+        self.assertNotEqual(outcome["state"], "CURRENT_OBSERVED")
+        self.assertEqual(api.merge_sends, 0)
+
+    def test_recovered_integration_budget_exhaustion_withholds_send_and_consumes_reservation(self):
+        base, f, api, service, _ = self.delivery()
+        self.record(f, service)
+        reader, writer = service(500)
+        outcome = execute_candidate(reader, reader, api, api, writer, api.policy(),
+                                    f.context, 40, f.raw, 50)
+        self.assertEqual(outcome["state"], "BLOCKED_BEFORE_SEND")
+        self.assertEqual(reader.budget.remaining, 0)
+        self.assertEqual(api.merge_sends, 0)
+        self.assertGreater(api.check_writes, 0)
+        self.assertEqual(api.checks[-1]["conclusion"], "failure")
+        state = base.ledger.read()[1][22]
+        self.assertEqual(state["integration"]["state"], "aborted_before_send")
+        self.assertEqual(state["status"], "consumed")
+        reader, writer = service()
+        with self.assertRaises(ValueError):
+            execute_candidate(reader, reader, api, api, writer, api.policy(),
+                              f.context, 40, f.raw, 50)
+        self.assertEqual(api.merge_sends, 0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,13 +49,14 @@ class PagedProduct:
         base = base[:-1]
         if page != "1":
             raise AssertionError("unexpected fixture page")
-        field = "jobs" if base.endswith("/jobs") else "artifacts" if base.endswith("/artifacts") else None
+        field = ("jobs" if base.endswith("/jobs") else "artifacts" if base.endswith("/artifacts")
+                 else "check_runs" if "/check-runs?" in base else None)
         rows = self.api.pages(base, field=field)
         return {"total_count": len(rows), field: rows} if field else rows
 
 
 class M4ReconciliationTests(unittest.TestCase):
-    def setUp(self):
+    def setup_ledger(self):
         directory = tempfile.TemporaryDirectory(prefix="m4b-fixture-")
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
@@ -71,6 +72,9 @@ class M4ReconciliationTests(unittest.TestCase):
         self.keys = Ed25519Events(self.der, self.pin, key)
         self.git = CountingGit()
         self.ledger = SignedGitDecisionLedger(self.git, genesis=git_fixture.GENESIS, keys=self.keys)
+
+    def setUp(self):
+        self.setup_ledger()
         self.fixture = transport_fixture.M3IntegratedTransportTests(
             "test_completed_m2_zip_to_substantive_current_review")
         self.fixture.setUp()

@@ -189,6 +189,27 @@ class M3FixtureApi(FixtureApi):
         self.files = [{"filename": "src/check.py", "sha": git_blob_sha(self.after),
                        "status": "modified", "changes": 2}]
         self.comments = []
+        self.recovery_commits = None
+
+    def configure_recovery(self, commits, changed_files):
+        """Expand the simulated external material, before sealing the M2 ZIP."""
+        self.recovery_commits = [f"{index + 100:040x}" for index in range(commits - 1)] + [self.head_sha]
+        self.pr.update(commits=commits, changed_files=changed_files)
+        for index in range(1, changed_files):
+            path = f"src/check{index}.py"
+            before, after = f"old-{index}\n".encode(), f"new-{index}\n".encode()
+            for tree, raw in ((self.base_tree, before), (self.head_tree, after)):
+                sha = git_blob_sha(raw)
+                self.blobs[sha] = {"sha": sha, "encoding": "base64", "size": len(raw),
+                                   "content": base64.b64encode(raw).decode("ascii")}
+                self.trees[tree]["tree"].append({"path": path, "type": "blob", "mode": "100644",
+                                                  "sha": sha, "size": len(raw)})
+            self.files.append({"filename": path, "sha": git_blob_sha(after),
+                               "status": "modified", "changes": 2})
+        # A tests subtree costs the third lane-read request even if the optional
+        # M1 pair is absent; simulate that worst single-page read shape.
+        for tree in self.trees.values():
+            tree["tree"].append({"path": "tests", "type": "tree", "mode": "040000", "sha": "2" * 40})
 
     def request(self, path):
         if path == f"{self.prefix}/check-runs/31":
@@ -209,14 +230,25 @@ class M3FixtureApi(FixtureApi):
                 if sha == self.preview_sha:
                     return {"sha": sha, "tree": {"sha": self.head_tree},
                             "parents": [{"sha": self.base_sha}, {"sha": self.head_sha}]}
+                if self.recovery_commits is not None:
+                    if sha == self.base_sha:
+                        return {"sha": sha, "tree": {"sha": self.base_tree}, "parents": []}
+                    index = self.recovery_commits.index(sha)
+                    parent = self.base_sha if index == 0 else self.recovery_commits[index - 1]
+                    return {"sha": sha, "tree": {"sha": self.head_tree if sha == self.head_sha
+                                                 else self.base_tree}, "parents": [{"sha": parent}]}
                 return {"sha": sha, "tree": {"sha": {self.base_sha: self.base_tree,
                                                      self.head_sha: self.head_tree}[sha]}}
             if suffix.startswith("/git/trees/"):
                 sha = suffix.rsplit("/", 1)[1].split("?", 1)[0]
                 if "recursive=1" in suffix:
                     return copy.deepcopy(self.trees[sha])
-                return {"sha": sha, "truncated": False,
-                        "tree": [{"path": "src", "mode": "040000", "type": "tree", "sha": "1" * 40}]}
+                if self.recovery_commits is not None and sha == "2" * 40:
+                    return {"sha": sha, "truncated": False, "tree": []}
+                entries = [{"path": "src", "mode": "040000", "type": "tree", "sha": "1" * 40}]
+                if self.recovery_commits is not None:
+                    entries.append({"path": "tests", "mode": "040000", "type": "tree", "sha": "2" * 40})
+                return {"sha": sha, "truncated": False, "tree": entries}
             if suffix.startswith("/git/blobs/"):
                 return copy.deepcopy(self.blobs[suffix.rsplit("/", 1)[1]])
             raise AssertionError(path)
@@ -225,6 +257,8 @@ class M3FixtureApi(FixtureApi):
     def pages(self, path, *, field=None):
         if path == f"{self.product}/pulls/22/files":
             return copy.deepcopy(self.files)
+        if path == f"{self.product}/pulls/22/commits" and self.recovery_commits is not None:
+            return [{"sha": sha} for sha in self.recovery_commits]
         if path == f"{self.product}/issues/22/comments":
             return copy.deepcopy(self.comments)
         result = super().pages(path, field=field)
@@ -235,8 +269,13 @@ class M3FixtureApi(FixtureApi):
 
 class M3IntegratedTransportTests(unittest.TestCase):
     def setUp(self):
+        self.build_transport()
+
+    def build_transport(self, recovered_shape=None):
         self.context = Context("a" * 40, 10, 2, 22)
         self.api = M3FixtureApi(self.context)
+        if recovered_shape is not None:
+            self.api.configure_recovery(*recovered_shape)
         policy, policy_digest = admin_policy()
         self.identity = target(self.api, policy, self.context)
         sandbox = load_sandbox()
