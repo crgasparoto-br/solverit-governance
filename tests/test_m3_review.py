@@ -4,7 +4,8 @@ import unittest
 
 from src.m2_transport import Context
 from src.m3_review import (
-    PREFIX, build_input, load_pinned, operator_policy, select_current, verify_comment,
+    PREFIX, authenticated_implementation_provenance, build_input, load_pinned,
+    operator_policy, prepare_provenance, select_current, verify_comment, verify_live,
 )
 
 
@@ -89,6 +90,200 @@ class M3ReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_comment({**self.body(), "user": {**self.comment["user"], "id": 3}},
                            self.input, self.policy)
+
+    def recovery_api(self, comment=None):
+        identity = self.input["packet"]["identity"]
+        repo = identity["repository"]
+        prefix = f"/repos/{repo}"
+        base, head, preview, tree = (identity[key] for key in
+                                     ("base_sha", "head_sha", "merge_preview_sha", "tree_sha"))
+        middle = "7" * 40
+        def commit(sha, parents, material_tree):
+            return {"sha": sha, "parents": [{"sha": p} for p in parents],
+                    "tree": {"sha": material_tree}}
+        class API:
+            def __init__(self):
+                self.pr = {"number": 22, "state": "open", "draft": False, "commits": 2,
+                           "base": {"ref": "main", "sha": base, "repo": {"full_name": repo}},
+                           "head": {"sha": head, "repo": {"full_name": repo}},
+                           "merge_commit_sha": preview}
+                self.commits = [{"sha": middle}, {"sha": head}]
+                self.objects = {base: commit(base, [], "6" * 40),
+                                middle: commit(middle, [base], "8" * 40),
+                                head: commit(head, [middle], tree),
+                                preview: commit(preview, [base, head], tree)}
+                self.comment = comment
+                self.reads = []
+                self.inventory_reads = 0
+                self.drift_after = None
+                self.edit_comment = False
+            def request(self, path, *, method="GET", data=None):
+                assert method == "GET" and data is None
+                self.reads.append(path)
+                if path == prefix:
+                    return {"owner": {"type": "User", "id": 255721831, "login": "crgasparoto-br"}}
+                if path == f"{prefix}/pulls/22":
+                    return copy.deepcopy(self.pr)
+                if path == f"{prefix}/issues/comments/20":
+                    row = copy.deepcopy(self.comment)
+                    if self.edit_comment:
+                        row["updated_at"] = "2026-12-14T12:03:00Z"
+                    return row
+                assert path.startswith(prefix + "/git/commits/")
+                return copy.deepcopy(self.objects[path.rsplit("/", 1)[1]])
+            def pages(self, path, *, field=None):
+                assert field is None
+                self.reads.append(path)
+                if path == f"{prefix}/issues/22/comments":
+                    return [copy.deepcopy(self.comment)]
+                assert path == f"{prefix}/pulls/22/commits"
+                self.inventory_reads += 1
+                rows = self.commits
+                if self.drift_after is not None and self.inventory_reads > self.drift_after:
+                    rows = rows[:-1]
+                return copy.deepcopy(rows)
+        return API()
+
+    def recovered_envelope(self, proof):
+        envelope = copy.deepcopy(self.envelope)
+        envelope["report"]["sessions"].update(
+            implementation={"type": "github-implementation-provenance",
+                            "original_session_unavailable": True, "github": copy.deepcopy(proof)},
+            audit="https://chatgpt.com/c/fixture-distinct-audit-context")
+        return envelope
+
+    def test_recovered_prepare_and_live_use_independently_read_exact_chain(self):
+        api = self.recovery_api()
+        prepared = prepare_provenance(api, self.input, self.policy)
+        proof = prepared["packet"]["implementation_provenance"]
+        identity = self.input["packet"]["identity"]
+        self.assertEqual(proof, {
+            "type": "github-implementation-provenance", "repository": identity["repository"],
+            "pull_request": 22, "issue": 23, "provenance_base_sha": identity["base_sha"],
+            "head_sha": identity["head_sha"], "tree_sha": identity["tree_sha"],
+            "commits": ["7" * 40, identity["head_sha"]],
+            "handoff": {"artifact_id": 15, "digest": "sha256:" + "f" * 64}})
+        self.assertNotIn("implementation_provenance", self.input["packet"])
+        self.assertEqual(prepared["evidence"], self.input["evidence"])
+        api.comment = self.body(self.recovered_envelope(proof))
+        api.reads.clear()
+        receipt = verify_live(api, self.input, self.policy, 20)
+        self.assertEqual(receipt["kind"], "REVIEW_VALIDATED_NOT_AUTHORIZATION")
+        self.assertFalse(receipt["third_party_identity_proven"])
+        self.assertFalse(receipt["historical_revocation_proven"])
+        self.assertEqual(api.reads.count(f"/repos/{identity['repository']}/git/commits/{identity['head_sha']}"), 2)
+        self.assertEqual(api.reads.count(f"/repos/{identity['repository']}/pulls/22/commits"), 4)
+
+    def test_recovered_chain_rejects_invalid_inventory_and_objects(self):
+        identity = self.input["packet"]["identity"]
+        base, head, preview = (identity[k] for k in ("base_sha", "head_sha", "merge_preview_sha"))
+        cases = {
+            "missing": lambda a: a.commits.pop(0),
+            "duplicate": lambda a: a.commits[0].update(sha=head),
+            "reordered": lambda a: a.commits.reverse(),
+            "malformed": lambda a: a.commits[0].update(sha="invalid"),
+            "wrong-count": lambda a: a.pr.update(commits=3),
+            "boolean-count": lambda a: a.pr.update(commits=True),
+            "oversize-count": lambda a: a.pr.update(commits=101),
+            "wrong-PR": lambda a: a.pr.update(number=23),
+            "draft": lambda a: a.pr.update(draft=True),
+            "closed": lambda a: a.pr.update(state="closed"),
+            "fork": lambda a: a.pr["head"]["repo"].update(full_name="foreign/repo"),
+            "moved-base": lambda a: a.pr["base"].update(sha="9" * 40),
+            "moved-head": lambda a: a.pr["head"].update(sha="9" * 40),
+            "merge-in-chain": lambda a: a.objects[head]["parents"].append({"sha": base}),
+            "wrong-parent": lambda a: a.objects[head].update(parents=[{"sha": base}]),
+            "wrong-object": lambda a: a.objects[head].update(sha="9" * 40),
+            "wrong-head-tree": lambda a: a.objects[head]["tree"].update(sha="9" * 40),
+            "wrong-preview-tree": lambda a: a.objects[preview]["tree"].update(sha="9" * 40),
+            "wrong-preview-parents": lambda a: a.objects[preview]["parents"].reverse(),
+            "inventory-drift": lambda a: setattr(a, "drift_after", 1),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                api = self.recovery_api()
+                mutate(api)
+                with self.assertRaises(ValueError):
+                    authenticated_implementation_provenance(api, self.input, self.policy)
+
+    def test_recovered_live_refuses_forged_or_stale_proof_and_lost_separation(self):
+        proof = authenticated_implementation_provenance(self.recovery_api(), self.input, self.policy)
+        mutations = {
+            "repository": lambda g: g.update(repository="foreign/repo"),
+            "issue": lambda g: g.update(issue=24),
+            "pull": lambda g: g.update(pull_request=23),
+            "base": lambda g: g.update(provenance_base_sha="9" * 40),
+            "head": lambda g: g.update(head_sha="9" * 40, commits=["9" * 40]),
+            "tree": lambda g: g.update(tree_sha="9" * 40),
+            "chain": lambda g: g.update(commits=[g["head_sha"]]),
+            "artifact": lambda g: g["handoff"].update(artifact_id=16),
+            "digest": lambda g: g["handoff"].update(digest="sha256:" + "9" * 64),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                envelope = self.recovered_envelope(proof)
+                mutate(envelope["report"]["sessions"]["implementation"]["github"])
+                api = self.recovery_api(self.body(envelope))
+                with self.assertRaises(ValueError):
+                    verify_live(api, self.input, self.policy, 20)
+        for key, value in (("audit", "https://github.com/owner/repo/pull/22"),
+                           ("separate_context_attested", False)):
+            envelope = self.recovered_envelope(proof)
+            envelope["report"]["sessions"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_live(self.recovery_api(self.body(envelope)), self.input, self.policy, 20)
+        envelope = self.recovered_envelope(proof)
+        envelope["report"]["sessions"]["implementation"]["original_session_unavailable"] = False
+        with self.assertRaises(ValueError):
+            verify_live(self.recovery_api(self.body(envelope)), self.input, self.policy, 20)
+
+    def test_recovered_rechecks_and_does_not_trust_prepared_proof(self):
+        prepared = prepare_provenance(self.recovery_api(), self.input, self.policy)
+        proof = prepared["packet"]["implementation_provenance"]
+        comment = self.body(self.recovered_envelope(proof))
+        api = self.recovery_api(comment)
+        api.drift_after = 2
+        with self.assertRaises(ValueError):
+            verify_live(api, prepared, self.policy, 20)
+        api = self.recovery_api(comment)
+        api.edit_comment = True
+        with self.assertRaises(ValueError):
+            verify_live(api, prepared, self.policy, 20)
+        api = self.recovery_api(comment)
+        api.commits.clear()
+        with self.assertRaises(ValueError):
+            verify_live(api, prepared, self.policy, 20)
+        with self.assertRaises(ValueError):
+            verify_comment(comment, self.input, self.policy)
+
+    def test_recovered_disabled_or_unavailable_does_not_break_textual_sessions(self):
+        proof = authenticated_implementation_provenance(self.recovery_api(), self.input, self.policy)
+        disabled = copy.deepcopy(self.policy)
+        disabled["implementation_provenance"]["mode"] = "disabled"
+        comment = self.body(self.recovered_envelope(proof))
+        api = self.recovery_api(comment)
+        self.assertEqual(prepare_provenance(api, self.input, disabled), self.input)
+        with self.assertRaises(ValueError):
+            verify_live(api, self.input, disabled, 20)
+        api = self.recovery_api(self.body())
+        api.commits.clear()
+        self.assertEqual(prepare_provenance(api, self.input, self.policy), self.input)
+        api.reads.clear()
+        receipt = verify_live(api, self.input, disabled, 20)
+        self.assertEqual(receipt["kind"], "REVIEW_VALIDATED_NOT_AUTHORIZATION")
+        self.assertFalse(any("/git/commits/" in path or path.endswith("/commits") for path in api.reads))
+
+    def test_provenance_binds_reconstructed_artifact_and_cannot_use_stale_evidence(self):
+        for field, value in (("artifact_id", 16), ("archive_sha256", "0" * 64), ("pull_number", 23)):
+            changed = copy.deepcopy(self.input)
+            changed["evidence"][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                authenticated_implementation_provenance(self.recovery_api(), changed, self.policy)
+        proof = authenticated_implementation_provenance(self.recovery_api(), self.input, self.policy)
+        envelope = self.recovered_envelope(proof)
+        envelope["evidence"]["run_attempt"] = 2
+        with self.assertRaises(ValueError):
+            verify_live(self.recovery_api(self.body(envelope)), self.input, self.policy, 20)
 
     def test_explicit_comment_cannot_fall_back_when_absent_edited_or_superseded(self):
         current = self.body()

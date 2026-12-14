@@ -270,3 +270,36 @@ workflows and rulesets remain unchanged. Regression tests exercise vanished
 supersession after failed persistence and restart, a lost merge ACK with
 actual invalidation, failure and lost ACK of the start, and a later failed
 observation after a completed follow-up. No operational credentials are used.
+
+## M3 — recovered implementation context
+
+When the real implementation conversation is unavailable and the pinned
+operator policy opts in to `github-implementation-provenance`, M3 prepare
+can expose `packet.implementation_provenance` in the non-authorizing input.
+The proof is derived from authenticated GitHub reads, not the review: exact
+open product PR, current base/HEAD/preview, a bounded complete ordered list
+of 1–100 unique PR commits, each immutable commit's single-parent link from
+the current base, and equality of the HEAD and preview trees. The handoff
+binds the exact already authenticated M2 artifact ID and archive digest.
+No historical fork-point, rebase transfer, merge commit in the chain or
+incomplete inventory is accepted by this route. If optional recovery is
+unavailable, prepare emits no proof; the ordinary real-session route remains
+usable.
+
+For a recovered review, the operator explicitly supplies
+`report.sessions.implementation` as an object containing
+`type: "github-implementation-provenance"`,
+`original_session_unavailable: true`, and `github` equal to the complete
+prepared proof. The real distinct audit-context reference and the operator's
+explicit separation declaration remain mandatory. M3 reconstructs the proof
+independently before and after verification, refuses any discrepancy, and
+never substitutes a fictional conversation. The pinned vendor validator
+still enforces all semantic-review anchors, exact passed test IDs, operator
+allowlist and non-authorizing receipt. Git proves material history and
+artifact binding, not historical conversation identity or human separation.
+
+The same-administrative-SHA M2/M3 restriction is unchanged. After an authorized
+installation of this candidate, new M2/M3 collection under that exact SHA is
+required; evidence from earlier authority stays historical, not silently
+transferred. No controller, App, ledger, integration, ruleset or activation
+pin changes here. A-003 remains open.
