@@ -114,3 +114,24 @@ same protected branch, not a mutable tag or direct ref update.
 An administrator-created installation or environment change is not an
 operator review, a successful check, or permission to migrate the Solverskills
 ruleset.
+
+## M4a signed decision service (inactive candidate)
+
+`src/signed_ledger.py` authenticates v2 ledger events with Ed25519 and binds
+signatures to repository, ref, pinned genesis, parent and exact event. An
+independently pinned public DER key is required; the private key must be
+supplied only by a future protected writer. Unsigned legacy history is not
+accepted by the signed reader. No key or genesis is provisioned here.
+`src/m4_record.py` connects the signed ledger to actual M2/M3 reconstruction
+and validation: record the latest visible immutable review body digest before
+validation, require the exact prior observation, record decision digests,
+revalidate and read back, revoke the exact observed review on known rejection.
+It refuses a previously observed but deleted or superseded review. The output
+is not authorization and cannot emit a check or merge. Tests use real
+Ed25519, receipt, source and review validators with simulated REST responses.
+No public ledger writer, credentials, ref protection, workflow wiring or
+operational pilot is installed. A signed old ancestor remains valid bytes;
+rollback resistance requires independently verified no-force/delete rules and
+exclusive writer/read consistency. Events deleted before first observation
+remain unknowable. M4b must handle broader reconciliation/unavailability and
+M4c exclusive integration. The product hard stop and inactive policy remain.

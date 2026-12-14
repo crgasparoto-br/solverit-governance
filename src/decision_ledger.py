@@ -38,22 +38,27 @@ def _blob_sha(raw: bytes) -> str:
 
 def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None:
     common = {"version", "operation", "kind", "pull_request", "comment_id"}
+    _require(type(event) is dict, "ledger event must be an object")
     kind = event.get("kind")
+    version = event.get("version")
     extra = {"identity_sha256", "policy_sha256", "evidence_sha256", "review_sha256"}
-    _require(set(event) == common | (extra if kind == "decision" else set()),
-             "invalid ledger event fields")
-    _require(type(event["version"]) is int and event["version"] == 1
+    fields = extra if kind == "decision" else ({"review_sha256"} if version == 2 and kind == "observe" else set())
+    _require(set(event) == common | fields, "invalid ledger event fields")
+    _require(type(event["version"]) is int and event["version"] in {1, 2}
              and type(event["operation"]) is str and OPERATION.fullmatch(event["operation"]) is not None
              and type(kind) is str and kind in {"decision", "observe", "revoke"}
              and type(event["pull_request"]) is int and event["pull_request"] > 0
              and type(event["comment_id"]) is int and event["comment_id"] > 0,
              "invalid ledger event")
-    if kind == "decision":
-        _require(all(_digest(event[name]) for name in extra), "invalid decision digest")
+    _require(all(_digest(event[name]) for name in fields), "invalid event digest")
     number, comment = event["pull_request"], event["comment_id"]
     current = state.setdefault(number, {"watermark": 0, "status": "empty", "decision": None})
     _require(comment >= current["watermark"], "review watermark cannot decrease")
     if kind == "decision":
+        if version == 2:
+            _require(current["watermark"] == comment and current["status"] == "observed"
+                     and current.get("observed_sha256") == event["review_sha256"],
+                     "signed decision requires the exact prior observation")
         _require(comment > current["watermark"]
                  or (comment == current["watermark"] and current["status"] == "observed"),
                  "decision must use an eligible review")
@@ -63,6 +68,8 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         _require(comment > current["watermark"], "observation must advance the watermark")
         current["decision"] = None
         current["status"] = "observed"
+        if version == 2:
+            current["observed_sha256"] = event["review_sha256"]
     else:
         current["decision"] = None
         current["status"] = "revoked"
@@ -84,6 +91,14 @@ class GitDecisionLedger:
         _require(row.get("ref") == f"refs/heads/{REF}" and _sha(sha),
                  "ledger ref is missing or malformed")
         return sha
+
+    def decode_event(self, raw: bytes, parent: str) -> dict[str, Any]:
+        event = strict_json(raw, limit=MAX_EVENT_BYTES)
+        _require(canonical(event) == raw, "ledger event is not canonical")
+        return event
+
+    def encode_event(self, event: dict[str, Any], parent: str) -> bytes:
+        return canonical(event)
 
     def read(self) -> tuple[str, dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
         head = self.head()
@@ -117,10 +132,9 @@ class GitDecisionLedger:
                 raise Blocked("ledger blob encoding is invalid") from exc
             _require(len(raw) == blob["size"] and _blob_sha(raw) == blob["sha"],
                      "ledger blob content differs")
-            event = strict_json(raw, limit=MAX_EVENT_BYTES)
-            _require(canonical(event) == raw, "ledger event is not canonical")
-            events.append(event)
-            cursor = parents[0]["sha"]
+            parent = parents[0]["sha"]
+            events.append(self.decode_event(raw, parent))
+            cursor = parent
         state: dict[int, dict[str, Any]] = {}
         operations: dict[str, dict[str, Any]] = {}
         for event in reversed(events):
@@ -142,7 +156,7 @@ class GitDecisionLedger:
             return head
         _require(len(operations) < MAX_EVENTS, "ledger history exceeds its bound")
         apply_event(state, event)
-        raw = canonical(event)
+        raw = self.encode_event(event, head)
         _require(len(raw) <= MAX_EVENT_BYTES, "ledger event exceeds its bound")
         blob = self.api.request(f"{self.prefix}/git/blobs", method="POST",
                                 data={"content": base64.b64encode(raw).decode(), "encoding": "base64"})
