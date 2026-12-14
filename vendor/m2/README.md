@@ -28,10 +28,28 @@ python3 src/m2_wheelhouse.py --wheelhouse "$WHEELHOUSE"
 printf 'Wheelhouse: %s\n' "$WHEELHOUSE"
 ```
 
-No execution of the product candidate, evidence transfer, authorization,
-or persistent decision occurs in this checkpoint. The copied sandbox is
-not yet wired into the administrative workflow. Review/adapt its test lane
-and receipt binding in the next M2 increment; enforce no-network execution
-with read-only wheelhouse and locks, and authenticate the exact material and
-the minimal evidence package before any consumer accepts it. The product
-authority must remain inactive. Existing M1 gates and workflows are unchanged.
+## Local sandbox checkpoint
+
+`src/m2_sandbox.py` stages a clean shallow checkout of an exact commit and
+verifies its tree and checked-out blob bytes before running the pinned sandbox
+with the locked wheels. Transformed checkout content and submodules are rejected.
+Supply a head and tree obtained independently; a local Git object alone does
+not authenticate a PR. The command creates a new output directory containing
+the bounded log, JUnit XML, sandbox receipt, and local material manifest.
+It uses `sudo -A` for the sandbox's bounded temporary result mount.
+
+```sh
+python3 src/m2_sandbox.py \
+  --source /absolute/path/to/solverskills \
+  --head EXACT_COMMIT_SHA --tree EXACT_TREE_SHA \
+  --wheelhouse "$WHEELHOUSE" --evidence /absolute/path/to/new-output
+```
+
+These local files are **not** authenticated GitHub Actions evidence, a review,
+or an approval. The administrative collector and workflow remain blocked.
+This manual staging path is not a hardened remote collector: fetching and
+checking out the complete input repository are not resource-bounded.
+Before any consumer accepts a package, implement and test authenticated
+run/attempt/job/artifact provenance, exact target revalidation, and binding
+of the receipt and outputs to that provenance. The product authority must
+remain inactive. Existing M1 gates and workflows are unchanged.
