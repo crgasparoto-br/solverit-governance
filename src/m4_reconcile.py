@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .m2_transport import Context, admin_policy, positive, require
 from .m3_review import collect_input, operator_policy, verify_live
-from .m4_record import decision_for, observe_current, revoke_known
+from .m4_record import ObservationBlocked, decision_for, observe_current, revoke_known
 from .signed_ledger import SignedGitDecisionLedger
 
 
@@ -55,7 +55,8 @@ def reconcile_current(product_api, ledger: SignedGitDecisionLedger, context: Con
     try:
         evidence_policy, _ = admin_policy()
         policy, operator_sha = operator_policy()
-        selected, body_sha = observe_current(product_api, ledger, evidence_policy["repository"], pull, policy)
+        selected, body_sha = observe_current(product_api, ledger, evidence_policy["repository"], pull, policy,
+                                              revoke_invalid=False)
         head, current = snapshot(ledger, pull)
         if current["watermark"] != selected["id"]:
             return result("SUPERSEDED", pull, head=head, watermark=current["watermark"],
@@ -78,6 +79,9 @@ def reconcile_current(product_api, ledger: SignedGitDecisionLedger, context: Con
         require(observed["status"] == "decided" and observed["decision"] == expected
                 and observed["watermark"] == watermark, "ledger changed during reconciliation")
         return result("CURRENT_OBSERVED", pull, head=head, watermark=watermark)
+    except ObservationBlocked as exc:
+        # Observation and compensation have one owner in this path.
+        return block_known(ledger, pull, exc.watermark, "observed_review_invalid")
     except Exception:
         # Revoke only the last known watermark. A competing newer observation
         # cannot be revoked by this stale run. Unknown is always blocking.

@@ -33,6 +33,26 @@ class CountingGit(git_fixture.GitApi):
         return super().request(path, method=method, data=data)
 
 
+class PagedProduct:
+    """Adapt fixture responses to the actual REST pagination contract."""
+
+    def __init__(self, api):
+        self.api = api
+
+    def request(self, path, *, method="GET", data=None):
+        if method != "GET" or data is not None:
+            raise AssertionError("product mutation attempted")
+        if "per_page=100&page=" not in path:
+            return self.api.request(path)
+        base, page = path.rsplit("per_page=100&page=", 1)
+        base = base[:-1]
+        if page != "1":
+            raise AssertionError("unexpected fixture page")
+        field = "jobs" if base.endswith("/jobs") else "artifacts" if base.endswith("/artifacts") else None
+        rows = self.api.pages(base, field=field)
+        return {"total_count": len(rows), field: rows} if field else rows
+
+
 class M4ReconciliationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="m4b-fixture-")
@@ -79,10 +99,20 @@ class M4ReconciliationTests(unittest.TestCase):
         self.assertEqual(self.reconcile()["state"], "REVOKED")
         self.assertEqual(self.ledger.read()[1][22]["status"], "revoked")
 
-    def test_issue_change_and_missing_evidence_are_blocking(self):
+    def test_issue_change_is_blocking(self):
         self.fixture.api.issue["body"] += "\n- [ ] Must validate another condition."
         self.assertEqual(self.reconcile()["state"], "REVOKED")
+
+    def test_missing_prior_evidence_revokes_a_current_decision(self):
         self.assertEqual(self.reconcile(raw=False)["state"], "REVOKED")
+        self.assertEqual(self.ledger.read()[1][22]["status"], "revoked")
+
+    def test_deleted_review_with_uncertain_revocation_never_repeats_patch(self):
+        self.fixture.api.comments = []
+        self.git.fail_before_write = True
+        before = self.git.patches
+        self.assertEqual(self.reconcile()["state"], "BLOCKED_UNKNOWN")
+        self.assertEqual(self.git.patches, before + 1)
 
     def test_revocation_unavailable_has_unknown_status_and_no_retry(self):
         self.git.fail_before_write = True
@@ -124,8 +154,16 @@ class M4ReconciliationTests(unittest.TestCase):
         config = load_backend(path)
         reader = open_reader(self.git, config, deadline=time.monotonic() + 20)
         self.assertEqual(reader.read()[1][22]["status"], "decided")
-        _, writer = open_candidate_service(self.fixture.api, self.git, config, private_key=self.private)
+        product, writer = open_candidate_service(PagedProduct(self.fixture.api), self.git, config,
+                                                 private_key=self.private)
         self.assertEqual(writer.read()[0], self.git.head)
+        before = self.git.writes
+        f = self.fixture
+        outcome = reconcile_current(product, writer, f.context, 40, f.raw)
+        self.assertEqual(outcome["state"], "CURRENT_OBSERVED")
+        self.assertEqual(self.git.writes, before)
+        self.assertLess(product.budget.remaining, config["limits"]["product_requests"])
+        self.assertLess(writer.api.budget.remaining, config["limits"]["ledger_requests"])
         config["public_key_sha256"] = "0" * 64
         path.write_text(json.dumps(config))
         with self.assertRaises(ValueError):

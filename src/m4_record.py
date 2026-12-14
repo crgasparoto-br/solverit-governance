@@ -40,7 +40,16 @@ def revoke_known(ledger: SignedGitDecisionLedger, pull: int, comment: int) -> No
             "revocation readback differs")
 
 
-def observe_current(api, ledger: SignedGitDecisionLedger, repository: str, pull: int, policy):
+class ObservationBlocked(Blocked):
+    """Invalid observed review whose exact watermark may be revoked by the caller."""
+
+    def __init__(self, message: str, watermark: int):
+        super().__init__(message)
+        self.watermark = watermark
+
+
+def observe_current(api, ledger: SignedGitDecisionLedger, repository: str, pull: int, policy,
+                    *, revoke_invalid: bool = True):
     validator = load_pinned("session_review.py")
     state = read_state(ledger, pull)
     prefix = f"/repos/{repository}"
@@ -58,9 +67,9 @@ def observe_current(api, ledger: SignedGitDecisionLedger, repository: str, pull:
     require(len({row["id"] for row in candidates}) == len(candidates),
             "duplicate operator comment IDs")
     if not candidates or max(row["id"] for row in candidates) < state["watermark"]:
-        if state["watermark"]:
+        if revoke_invalid and state["watermark"]:
             revoke_known(ledger, pull, state["watermark"])
-        raise Blocked("observed review is missing; no fallback")
+        raise ObservationBlocked("observed review is missing; no fallback", state["watermark"])
     selected = max(candidates, key=lambda row: row["id"])
     snapshot = validator.review_snapshot(selected, repository, pull)
     require(snapshot["url"].startswith("https://api.github.com/")
@@ -75,8 +84,9 @@ def observe_current(api, ledger: SignedGitDecisionLedger, repository: str, pull:
             "review was superseded or revoked")
     if (state.get("observed_sha256") != review_sha
             or selected.get("created_at") != selected.get("updated_at")):
-        revoke_known(ledger, pull, comment)
-        raise Blocked("observed review changed or was edited")
+        if revoke_invalid:
+            revoke_known(ledger, pull, comment)
+        raise ObservationBlocked("observed review changed or was edited", comment)
     return selected, review_sha
 
 
