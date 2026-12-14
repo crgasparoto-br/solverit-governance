@@ -545,6 +545,10 @@ class ControllerPolicyTests(unittest.TestCase):
         self.assertIn("steps.activation.outputs.active == 'true'", workflow)
         self.assertIn("repositories: solverskills", workflow)
         self.assertIn("permission-checks: write", workflow)
+        self.assertNotIn("needs: collect-candidate-evidence", workflow)
+        self.assertIn("needs: runtime-preflight", workflow)
+        self.assertIn("python -m src.m4_runtime run", workflow)
+        self.assertIn("github.event_name == 'schedule' && 'scan'", workflow)
         self.assertIn("persist-credentials: false", workflow)
         update_job = workflow.split("  authorize-controller-update:", 1)[1]
         self.assertIn("APP_INSTALLATION_TOKEN: ${{ steps.update-app-token.outputs.token }}", update_job)

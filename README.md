@@ -178,3 +178,41 @@ The proposed exclusive layer contains only Restrict updates, with the dedicated 
 Recovery must not depend on the unavailable product controller. Keep current gates and the exclusive integration layer; disable/freeze the executor and writer using the independently controlled administrative boundary, preserve the signed history and record the exact unresolved operation. Verify the PR and merge commit via authenticated readback. If exact success is established, reconcile it without a new send. If a send is uncertain and no exact result exists, do not reset the ledger, re-enable merge or retry automatically; an independently reviewed administrative recovery must establish that the former invocation cannot send and that no merge was accepted. Do not delete history or revoke rules for convenience. Retain the last trusted version and a reviewed restore procedure separate from the failing authorization check. The backend writer/key/genesis, actual credential identity, recovery authorization, exclusive enforcement and live pilot are not configured here. Existing product and administrative activation hard stops remain. CI uses synthetic REST responses with real M2/M3 validators and signed ledger; not a real check or merge.
 
 References: https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request ; https://docs.github.com/en/rest/repos/rules ; https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets ; https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets .
+
+## Corrections to A-001/A-002 (inactive candidate)
+
+The ledger now separates reservation from a signed, compare-and-append
+`send_started` transition. A persisted revoke or superseding observation
+before that transition wins; no new decision replaces an unresolved
+integration. A late invalidation is preserved as pending and reported if a
+merge is subsequently confirmed; it is not misrepresented as an atomic
+cancellation of an external request. A lost send-start acknowledgement does
+not permit sending. The actual GitHub API/ledger race remains a pilot limit.
+
+`approval-authority.yml` removes the permanently failing collector dependency.
+A reachable credential-free preflight handles manual dispatch and scheduled
+scan. A separate protected job uses the single `src/m4_runtime.py` entry point
+for explicit record/reconcile/integrate/recover or bounded scan. New signed
+decisions carry the prior M2 locator. Scan and recovery never mint check or
+merge effect tokens or send a merge. Product and ledger tokens are scoped to
+one repository; ledger layers must read back as pinned update-only writer and
+no-bypass delete/force protections. Effect tokens are separate and minted only
+for explicit integration. The runtime checks the pins, token scope and
+installation-ID outputs from the pinned minting action. No credentials or
+rules are configured by this PR. A new, separately reviewed administrative
+revision and explicit approval are needed to set any runtime pin or switch.
+The original legacy product controller hard stop remains intact. This is
+wiring for a future protected runtime, not authorization to enable it.
+
+A-003: the pinned M3 validator authenticates report structure, line anchors,
+case IDs and declared context; it cannot establish semantic adequacy by
+itself. Before activation require a separate human technical audit and real
+negative-control evidence: the exact candidate and deliberate faulty variant,
+controlled change/diff hash, command and expected discriminatory failure,
+raw bounded outputs and hashes, authenticated producer/run/attempt and an
+independent assessment that the control fails for the intended reason. A
+passing test ID or an artificially forced failure is not that evidence.
+Record the actual positive/negative pilot results in the acceptance matrix;
+no fabricated raw evidence or automatically generated audit is permitted.
+This semantic/pilot requirement is still open. No assertion of operational
+readiness is made by offline CI.

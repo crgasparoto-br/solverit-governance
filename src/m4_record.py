@@ -103,7 +103,9 @@ def decision_for(review_input, receipt, context, comment_id, operator_policy_sha
                                           "evidence": evidence["evidence_policy_sha256"],
                                           "admin_sha": context.admin_sha}),
                  evidence_sha256=hash_value(evidence),
-                 review_sha256=receipt["review_body_sha256"])
+                 review_sha256=receipt["review_body_sha256"], admin_sha=context.admin_sha,
+                 evidence_run=context.run_id, evidence_attempt=context.attempt,
+                 artifact_id=evidence["artifact_id"])
 
 
 def record_current(product_api, ledger: SignedGitDecisionLedger, context: Context,

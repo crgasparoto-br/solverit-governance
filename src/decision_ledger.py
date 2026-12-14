@@ -50,7 +50,9 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         "merge_confirmed": {"reservation_operation", "merge_sha"},
         "aborted_before_send": {"reservation_operation"},
     }
-    fields = (extra if kind == "decision" else
+    locator = {"admin_sha", "evidence_run", "evidence_attempt", "artifact_id"}
+    delivery = locator if kind == "decision" and locator & set(event) else set()
+    fields = (extra | delivery if kind == "decision" else
               {"review_sha256"} if version == 2 and kind == "observe" else
               integration_fields.get(kind, set()))
     _require(set(event) == common | fields, "invalid ledger event fields")
@@ -66,7 +68,11 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
     if kind in integration_fields:
         apply_integration_event(state, current, event)
         return
-    _require(all(_digest(event[name]) for name in fields), "invalid event digest")
+    _require(all(_digest(event[name]) for name in fields - delivery), "invalid event digest")
+    if delivery:
+        _require(version == 2 and _sha(event["admin_sha"])
+                 and all(type(event[key]) is int and event[key] > 0 for key in locator - {"admin_sha"}),
+                 "invalid signed evidence locator")
     _require(comment >= current["watermark"], "review watermark cannot decrease")
     attempt = current.get("integration") or {}
     _require(kind != "decision" or attempt.get("state") not in UNRESOLVED,
