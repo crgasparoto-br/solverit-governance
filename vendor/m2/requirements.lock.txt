@@ -1,0 +1,37 @@
+# lockfile gerado de requirements.txt
+# contexto: python 3.12.3 em linux x86_64
+# regenerar: python scripts/lock_dependencies.py --manifest requirements.txt
+# nao editar a mao: alterar o manifest e regenerar
+
+# via pytest-xdist
+# arquivo: execnet-2.1.2-py3-none-any.whl
+execnet==2.1.2 \
+    --hash=sha256:67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec
+# via pytest
+# arquivo: iniconfig-2.3.1-py3-none-any.whl
+iniconfig==2.3.1 \
+    --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7
+# arquivo: packaging-26.4-py3-none-any.whl
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+# via pytest
+# arquivo: pluggy-1.7.0-py3-none-any.whl
+pluggy==1.7.0 \
+    --hash=sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec
+# via pytest
+# arquivo: pygments-2.21.0-py3-none-any.whl
+pygments==2.21.0 \
+    --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9
+# via execnet, pytest-xdist
+# arquivo: pytest-9.2.0-py3-none-any.whl
+pytest==9.2.0 \
+    --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588
+# arquivo: pytest_xdist-3.8.0-py3-none-any.whl
+pytest-xdist==3.8.0 \
+    --hash=sha256:202ca578cfeb7370784a8c33d6d05bc6e13b4f25b5053c30a152269fd10f0b88
+# arquivo: pyyaml-6.0.4-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
+pyyaml==6.0.4 \
+    --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0
+# arquivo: ruff-0.14.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+ruff==0.14.1 \
+    --hash=sha256:cabcaa9ccf8089fb4fdb78d17cc0e28241520f50f4c2e88cb6261ed083d85151
