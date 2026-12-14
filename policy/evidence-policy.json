@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "version": "1.0.0",
+  "repository": "crgasparoto-br/solverskills",
+  "base_ref": "main",
+  "issue_reference_pattern": "(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#([0-9]+)",
+  "required_checks": [
+    "Governance tests"
+  ],
+  "candidate_commands": [
+    "python3 -m unittest discover -s tests -v"
+  ],
+  "max_changed_files": 2500,
+  "max_source_bytes": 33554432,
+  "execution": {
+    "network": false,
+    "credentials": false,
+    "approval_token": false
+  }
+}

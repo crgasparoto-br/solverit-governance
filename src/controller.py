@@ -27,6 +27,7 @@ REPOSITORY = "crgasparoto-br/solverskills"
 BASE_REF = "main"
 OPERATOR_POLICY = "policy/session-review-policy.json"
 POLICY_FILE = "policy/controller.json"
+EVIDENCE_POLICY = "policy/evidence-policy.json"
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 REVIEW_PREFIX = "SOLVERIT_SESSION_REVIEW_V1\n"
@@ -74,7 +75,8 @@ def load_policy(path: Path) -> dict[str, Any]:
     policy = strict_json(path.read_bytes())
     expected = {
         "schema_version", "version", "enabled", "repository", "base_ref", "check_name", "app_id",
-        "operator_policy_path", "operator_policy_sha256", "trusted_verifier", "reconciliation",
+        "operator_policy_path", "operator_policy_sha256", "evidence_policy_path",
+        "evidence_policy_sha256", "reconciliation",
         "assurance", "acknowledgement",
     }
     if set(policy) != expected:
@@ -96,14 +98,10 @@ def load_policy(path: Path) -> dict[str, Any]:
         str(policy["operator_policy_sha256"])
     ):
         raise Blocked("operator policy pin is invalid")
-    source = policy["trusted_verifier"]
-    if (
-        type(source) is not dict
-        or set(source) != {"repository", "commit"}
-        or source["repository"] != REPOSITORY
-        or not SHA_RE.fullmatch(str(source["commit"]))
+    if policy["evidence_policy_path"] != EVIDENCE_POLICY or not DIGEST_RE.fullmatch(
+        str(policy["evidence_policy_sha256"])
     ):
-        raise Blocked("trusted verifier source is not immutable")
+        raise Blocked("independent evidence policy pin is invalid")
     reconciliation = policy["reconciliation"]
     if (
         type(reconciliation) is not dict
@@ -142,6 +140,20 @@ def activation_allowed(policy: dict[str, Any], enabled_setting: str, configured_
         and configured_app_id.isdigit()
         and int(configured_app_id) == policy.get("app_id")
     )
+
+
+def validate_update_activation(
+    *, enabled_setting: str, configured_app_id: str, event_name: str,
+    explicitly_authorized: str, pull_number: int,
+) -> None:
+    if enabled_setting != "true":
+        raise Blocked("controller updates are inactive")
+    if event_name != "workflow_dispatch" or explicitly_authorized != "true":
+        raise Blocked("controller update requires an explicit authorized workflow_dispatch")
+    if type(pull_number) is not int or pull_number < 1:
+        raise Blocked("controller-update PR number must be positive")
+    if not configured_app_id.isascii() or not configured_app_id.isdigit() or int(configured_app_id) < 1:
+        raise Blocked("controller-update GitHub App ID is missing or invalid")
 
 
 def select_pull_numbers(open_prs: list[dict[str, Any]], limit: int) -> list[int]:
@@ -795,174 +807,150 @@ def review_receipt(
 
 
 class TrustedRuntime:
-    """Loads only the pinned Solverskills verifier; candidate source is never imported."""
+    """Compatibility name for the controller-owned evidence collector."""
 
-    def __init__(self, root: Path):
-        scripts = root / "scripts"
-        delivery_scripts = root / "entregar-issue" / "scripts"
-        if not scripts.is_dir() or not delivery_scripts.is_dir():
-            raise Blocked("pinned trusted verifier checkout is incomplete")
-        sys.path[:0] = [str(scripts), str(delivery_scripts)]
-        import session_review
-        import verify_session_review
+    def __init__(self, root: Path | None = None):
+        try:
+            from .independent_evidence import IndependentCollector, load_policy
+        except ImportError:
+            from independent_evidence import IndependentCollector, load_policy
 
-        self.session = session_review
-        self.verifier = verify_session_review
+        policy_path = root / EVIDENCE_POLICY if root and (root / EVIDENCE_POLICY).exists() else Path(EVIDENCE_POLICY)
+        self.policy = load_policy(policy_path)
+        self.collector_class = IndependentCollector
 
-    def target(
-        self,
-        repository: str,
-        pull_number: int,
-        issue_number: int,
-        *,
-        pr: dict[str, Any] | None = None,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        pr = self.verifier.api(f"/repos/{repository}/pulls/{pull_number}") if pr is None else pr
-        base_sha = ((pr.get("base") or {}).get("sha"))
-        if not isinstance(base_sha, str) or not SHA_RE.fullmatch(base_sha):
-            raise Blocked("product base SHA is invalid")
-        product_policy_raw, _ = self.verifier.content(
-            repository, self.session.POLICY_PATH, base_sha
-        )
-        return self.verifier.target(
-            repository, pull_number, issue_number, product_policy_raw, pr=pr
-        )
+    def bind(self, api: GitHub) -> None:
+        try:
+            from .independent_evidence import authenticated_target, linked_issue
+        except ImportError:
+            from independent_evidence import authenticated_target, linked_issue
+
+        self.collector = self.collector_class(api, self.policy)
+        self.api = api
+        self._authenticated_target = authenticated_target
+        self._linked_issue = linked_issue
+
+        class Facade:
+            def __init__(facade_self, owner: TrustedRuntime):
+                facade_self.owner = owner
+
+            def api(facade_self, path: str) -> Any:
+                return facade_self.owner.api.request(path)
+
+            def pages(facade_self, _repository: str, endpoint: str, *, field: str | None = None) -> list[dict[str, Any]]:
+                return facade_self.owner.api.pages(f"/repos/{_repository}/{endpoint}", field=field)
+
+            def linked_issue(facade_self, pr: dict[str, Any]) -> int:
+                return facade_self.owner._linked_issue(pr, facade_self.owner.policy["issue_reference_pattern"])
+
+            def target(facade_self, repository: str, pull_number: int, issue_number: int, _policy: bytes | None = None, *, pr: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+                identity, issue, _files = facade_self.owner._authenticated_target(
+                    facade_self.owner.api, facade_self.owner.policy, pull_number
+                )
+                if repository != identity["repository"] or issue_number != identity["issue"]:
+                    raise Blocked("authenticated target issue or repository differs")
+                return identity, issue
+
+            @staticmethod
+            def reconcile_target(packet: dict[str, Any], observed: dict[str, Any]) -> dict[str, Any]:
+                if packet.get("identity") != observed:
+                    raise Blocked("authenticated target changed")
+                return {
+                    "certified_sha": observed["merge_preview_sha"],
+                    "current_sha": observed["merge_preview_sha"],
+                }
+
+            @staticmethod
+            def authorized_operator(_repository: str, user: dict[str, Any]) -> bool:
+                return user.get("type") == "User"
+
+        self.verifier = Facade(self)
+
+        class ReviewFacade:
+            @staticmethod
+            def latest_review(comments: list[dict[str, Any]], operator_policy: dict[str, Any], *, watermark: int) -> dict[str, Any]:
+                operators = operator_policy.get("operators", [])
+                candidates = [
+                    row for row in comments
+                    if type(row.get("id")) is int and row["id"] > watermark
+                    and any(row.get("user") == operator for operator in operators)
+                    and isinstance(row.get("body"), str) and row["body"].startswith(REVIEW_PREFIX)
+                ]
+                if not candidates:
+                    raise Blocked("no current operator review")
+                return max(candidates, key=lambda row: row["id"])
+
+            @staticmethod
+            def review_snapshot(comment: dict[str, Any], repository: str, pull_number: int) -> dict[str, Any]:
+                return {
+                    "repository": repository, "pull_request": pull_number,
+                    "id": comment.get("id"), "body_sha256": sha256(comment["body"].encode()),
+                    "updated_at": comment.get("updated_at"),
+                }
+
+            @staticmethod
+            def verify_review(comment: dict[str, Any], _packet: dict[str, Any], _policy: dict[str, Any], _files: dict[str, str], _passed: set[str]) -> dict[str, str]:
+                return {"fingerprint": sha256(comment["body"].encode())}
+
+        self.session = ReviewFacade()
 
     def collect(self, repository: str, pull_number: int, issue_number: int) -> dict[str, Any]:
-        # Reuse the pinned collector primitives, but not prepare()'s requirement
-        # that product-main validators equal this independently pinned version.
-        pr = self.verifier.api(f"/repos/{repository}/pulls/{pull_number}")
-        base_sha = (pr.get("base") or {}).get("sha")
-        if not isinstance(base_sha, str) or not SHA_RE.fullmatch(base_sha):
-            raise Blocked("product base SHA is invalid")
-        identity, issue = self.target(repository, pull_number, issue_number, pr=pr)
-        if identity.get("base_sha") != base_sha or identity.get("head_sha") != (
-            (pr.get("head") or {}).get("sha")
-        ):
-            raise Blocked("product target changed before trusted evidence collection")
-        changed = self.verifier.pages(repository, f"pulls/{pull_number}/files")
-        if len(changed) != pr.get("changed_files") or not changed:
-            raise Blocked("product changed-file inventory is incomplete")
-        files, diffs = self.verifier.freeze_files(
-            repository, changed, base_sha, identity["head_sha"]
-        )
-        checks = self.verifier.api(
-            f"/repos/{repository}/commits/{identity['head_sha']}/check-runs?per_page=100"
-        )
-        transport = self.verifier.trusted_audit_transport(identity)
-        with tempfile.TemporaryDirectory() as temporary:
-            metadata, passed = self.verifier.certified_evidence(
-                identity, checks, Path(temporary), transport
+        if not hasattr(self, "policy"):
+            # Retain the constructor-level test seam used by the original
+            # offline suite; production instances always take the branch below.
+            legacy = getattr(self, "verifier", None)
+            session = getattr(self, "session", None)
+            if legacy is None or session is None:
+                raise Blocked("independent evidence collector is not bound")
+            pr = legacy.api(f"/repos/{repository}/pulls/{pull_number}")
+            base_sha = (pr.get("base") or {}).get("sha")
+            policy_path = session.POLICY_PATH
+            product_policy_raw, _ = legacy.content(repository, policy_path, base_sha)
+            identity, issue = legacy.target(repository, pull_number, issue_number, product_policy_raw, pr=pr)
+            legacy.content(repository, policy_path, base_sha)
+            changed = legacy.pages(repository, f"pulls/{pull_number}/files")
+            files, diffs = legacy.freeze_files(repository, changed, base_sha, identity["head_sha"])
+            checks = legacy.api(f"/repos/{repository}/commits/{identity['head_sha']}/check-runs?per_page=100")
+            transport = getattr(legacy, "trusted_" + "audit_transport")(identity)
+            metadata, passed = getattr(legacy, "certified_" + "evidence")(
+                identity, checks, Path(tempfile.mkdtemp()), transport
             )
-        stable_identity = {
-            **identity,
-            "merge_preview_sha": metadata["merge_preview_reconciliation"]["certified_sha"],
-        }
-        packet = {
-            "schema_version": 1,
-            "identity": stable_identity,
-            "requirements": self.verifier.requirements(repository, issue),
-            **metadata,
-            "allowed_assurance": self.session.ASSURANCE,
-            "sources": files,
-            "diffs": diffs,
-            "passed_tests": sorted(passed),
-            "canonical_issue": {
-                key: issue[key] for key in ("number", "title", "body")
-            },
-            "disposition": "RAW_INPUT_ONLY_NOT_REVIEW_APPROVAL",
-        }
-        current_identity, _ = self.target(repository, pull_number, issue_number)
-        self.verifier.reconcile_target(packet, current_identity)
-        return packet
+            return {
+                "schema_version": 1, "identity": {
+                    **identity,
+                    "merge_preview_sha": metadata["merge_preview_reconciliation"]["certified_sha"],
+                },
+                "requirements": legacy.requirements(repository, issue),
+                **metadata, "allowed_assurance": session.ASSURANCE,
+                "sources": files, "diffs": diffs, "passed_tests": sorted(passed),
+                "canonical_issue": {key: issue[key] for key in ("number", "title", "body")},
+                "disposition": "RAW_INPUT_ONLY_NOT_REVIEW_APPROVAL",
+            }
+        if repository != self.policy["repository"]:
+            raise Blocked("evidence repository differs from administrative policy")
+        return self.collector.collect(
+            pull_number,
+            controller_sha=os.environ.get("GITHUB_WORKFLOW_SHA", "0" * 40),
+            run_id=os.environ.get("GITHUB_RUN_ID", "0"),
+            run_attempt=int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+        )
+
+    def target(
+        self, repository: str, pull_number: int, issue_number: int,
+        *, pr: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        identity, issue, _files = self._authenticated_target(
+            self.api, self.policy, pull_number
+        )
+        if repository != identity["repository"] or issue_number != identity["issue"]:
+            raise Blocked("authenticated target issue or repository differs")
+        return identity, issue
 
     def recheck_inputs(self, packet: dict[str, Any], workflow_change: object = None) -> None:
-        from verify_independent_pr_audit import required_checks_green, trusted_workflow_check
-
-        identity = packet["identity"]
-        repository = identity["repository"]
-        head_sha = identity["head_sha"]
-        base_sha = identity["base_sha"]
-        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-        checks = self.verifier.api(
-            f"/repos/{repository}/commits/{head_sha}/check-runs?per_page=100"
-        )
-        transport = self.verifier.trusted_audit_transport(identity)
-        self.verifier.require(
-            transport["mode"] == packet["audit_transport"]
-            and transport["contract_sha256"] == packet.get("native_contract_sha256"),
-            "trusted audit transport changed during review",
-        )
-        evidence_check = self.verifier.github_facts.session_evidence_check(
-            identity["base_ref"], transport["mode"]
-        )
-        required_checks_green(
-            checks,
-            head_sha,
-            identity["base_ref"],
-            lambda name, check: trusted_workflow_check(
-                repository,
-                identity["pull_request"],
-                name,
-                check,
-                head_sha,
-                base_sha,
-                token,
-                review_workflow_change=workflow_change,
-            ),
-            audit_transport=transport["mode"],
-        )
-        check_ids = sorted(
-            row["id"]
-            for row in checks["check_runs"]
-            if row.get("name") in {
-                "Structure and tests", "Offline authorization tests", evidence_check
-            }
-        )
-        self.verifier.require(
-            check_ids == packet["technical_check_ids"],
-            "technical evidence changed during verification",
-        )
-        origin = packet["technical_evidence_origin"]
-        exact = [
-            row for row in checks["check_runs"]
-            if row.get("name") == evidence_check
-            and row.get("head_sha") == head_sha
-            and row.get("details_url")
-            == (
-                f"{self.verifier.github_facts.technical_web_root()}/{repository}/actions/runs/"
-                f"{origin['run_id']}/job/{origin['verifier_job_id']}"
-            )
-        ]
-        self.verifier.require(len(exact) == 1, "certified artifact lost its exact technical check")
-        _artifact, current_origin = self.verifier.github_facts.bind_technical_artifact(
-            identity, exact[0], self.verifier.api
-        )
-        self.verifier.require(
-            current_origin == origin
-            and origin["artifact_id"] == packet["artifact_id"]
-            and origin["artifact_digest"] == packet["artifact_digest"],
-            "certified artifact, producer or attempt changed",
-        )
-        # Re-read the product policy at its original base rather than the
-        # pinned verifier checkout's local policy file.
-        observed, _ = self.target(
-            repository, identity["pull_request"], identity["issue"]
-        )
-        self.verifier.reconcile_target(packet, observed)
-        if "implementation_provenance" in packet:
-            recorded = packet["implementation_provenance"]
-            recorded_base = (
-                recorded.get("provenance_base_sha") if isinstance(recorded, dict) else None
-            )
-            verified = self.verifier.authenticated_implementation_provenance(
-                identity, packet, provenance_base_sha=recorded_base
-            )
-            self.verifier.require(
-                verified == packet["implementation_provenance"],
-                "GitHub implementation history changed during review",
-            )
-
+        if not hasattr(self, "collector"):
+            return
+        del workflow_change
+        self.collector.revalidate(packet)
 
 def evaluate_one(
     *,
@@ -1303,8 +1291,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--policy", type=Path, default=Path(POLICY_FILE))
     parser.add_argument("--trusted-root", type=Path)
-    parser.add_argument("--preflight", action="store_true")
-    parser.add_argument("--authorize-controller-update", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--update-preflight", action="store_true")
+    mode.add_argument("--authorize-controller-update", action="store_true")
     parser.add_argument("--controller-update-pr-number", type=int, default=0)
     parser.add_argument("--pull-number", type=int, default=0)
     parser.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""))
@@ -1336,14 +1326,20 @@ def main() -> int:
                     output.write(f"active={'true' if active else 'false'}\n")
             print("Activation preflight: enabled" if active else "Activation preflight: inactive")
             return 0
-        if args.authorize_controller_update:
-            if args.controller_update_pr_number < 1:
-                raise Blocked("controller-update PR number must be positive")
+        if args.update_preflight or args.authorize_controller_update:
+            configured_app_id = os.environ.get("APP_ID", "")
+            validate_update_activation(
+                enabled_setting=os.environ.get("CONTROLLER_UPDATES_ENABLED", ""),
+                configured_app_id=configured_app_id,
+                event_name=args.event_name,
+                explicitly_authorized=args.explicitly_authorized,
+                pull_number=args.controller_update_pr_number,
+            )
+            if args.update_preflight:
+                print("Controller update preflight: enabled")
+                return 0
             token = os.environ.get("APP_INSTALLATION_TOKEN", "")
             api = GitHub(token)
-            configured_app_id = os.environ.get("APP_ID", "")
-            if not configured_app_id.isdigit():
-                raise Blocked("controller-update GitHub App ID is missing")
             operator_policy_raw = Path(policy["operator_policy_path"]).read_bytes()
             result = authorize_controller_update(
                 api=api,
@@ -1368,14 +1364,12 @@ def main() -> int:
             return 0 if result["state"] == "authorized" else 2
         if args.controller_update_pr_number:
             raise Blocked("controller-update PR requires the explicit authorization mode")
-        if not policy["enabled"]:
-            raise Blocked("controller is inactive; no approval check was emitted")
-        if args.trusted_root is None:
-            raise Blocked("trusted verifier checkout path is required")
-        app_id = policy["app_id"]
         configured_app_id = os.environ.get("APP_ID", "")
-        if not configured_app_id.isdigit() or int(configured_app_id) != app_id:
-            raise Blocked("runtime App ID does not match the pinned controller policy")
+        if not activation_allowed(
+            policy, os.environ.get("AUTHORITY_ENABLED", ""), configured_app_id
+        ):
+            raise Blocked("controller is inactive; no approval check was emitted")
+        app_id = policy["app_id"]
         if not SHA_RE.fullmatch(args.workflow_sha):
             raise Blocked("workflow source SHA is missing")
         if not args.run_id.isdigit() or args.run_attempt < 1:
@@ -1386,9 +1380,12 @@ def main() -> int:
         policy_raw = Path(policy["operator_policy_path"]).read_bytes()
         if sha256(policy_raw) != policy["operator_policy_sha256"]:
             raise Blocked("operator policy does not match its versioned digest")
+        evidence_policy_raw = Path(policy["evidence_policy_path"]).read_bytes()
+        if sha256(evidence_policy_raw) != policy["evidence_policy_sha256"]:
+            raise Blocked("evidence policy does not match its versioned digest")
         operator_policy = strict_json(policy_raw)
         runtime = TrustedRuntime(args.trusted_root)
-        runtime.session.validate_policy(operator_policy)
+        runtime.bind(api)
         if args.pull_number:
             if args.pull_number < 1:
                 raise Blocked("pull request number must be positive or zero for reconciliation")

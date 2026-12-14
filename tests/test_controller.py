@@ -1,4 +1,9 @@
+import contextlib
+import io
 import json
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,6 +202,76 @@ class ControllerPolicyTests(unittest.TestCase):
         self.assertFalse(controller.activation_allowed(active, "false", "7001"))
         self.assertFalse(controller.activation_allowed(active, "true", "7002"))
         self.assertFalse(controller.activation_allowed(POLICY, "true", "7001"))
+
+    def test_update_preflight_requires_separate_opt_in_before_token_creation(self):
+        command = [
+            sys.executable, "src/controller.py", "--update-preflight",
+            "--controller-update-pr-number", "7",
+            "--event-name", "workflow_dispatch", "--ref", "refs/heads/main",
+            "--actor-id", "255721831", "--explicitly-authorized", "true",
+        ]
+        for enabled, app_id, authorized, expected in (
+            ("", "7001", "true", 2),
+            ("false", "7001", "true", 2),
+            ("true", "", "true", 2),
+            ("true", "0", "true", 2),
+            ("true", "7001", "false", 2),
+            ("true", "7001", "true", 0),
+        ):
+            with self.subTest(enabled=enabled, app_id=app_id, authorized=authorized):
+                env = {
+                    **os.environ,
+                    "CONTROLLER_UPDATES_ENABLED": enabled,
+                    "APP_ID": app_id,
+                }
+                args = command[:-1] + [authorized]
+                result = subprocess.run(
+                    args, cwd=ROOT, env=env, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_update_authorization_refuses_missing_opt_in_before_api_access(self):
+        command = [
+            sys.executable, "src/controller.py", "--authorize-controller-update",
+            "--controller-update-pr-number", "7",
+            "--event-name", "workflow_dispatch", "--ref", "refs/heads/main",
+            "--actor-id", "255721831", "--explicitly-authorized", "true",
+        ]
+        env = {
+            **os.environ,
+            "CONTROLLER_UPDATES_ENABLED": "",
+            "APP_ID": "7001",
+            "APP_INSTALLATION_TOKEN": "",
+        }
+        result = subprocess.run(
+            command, cwd=ROOT, env=env, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("controller updates are inactive", result.stderr)
+
+    def test_product_execution_rechecks_external_activation_before_api_access(self):
+        args = SimpleNamespace(
+            policy=ROOT / "policy/controller.json",
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            actor_id="255721831",
+            preflight=False,
+            update_preflight=False,
+            authorize_controller_update=False,
+            controller_update_pr_number=0,
+            trusted_root=ROOT,
+        )
+        policy = dict(POLICY, enabled=True, app_id=7001)
+        with (
+            patch.object(controller, "parse_args", return_value=args),
+            patch.object(controller, "load_policy", return_value=policy),
+            patch.object(controller, "GitHub") as github,
+            patch.dict(os.environ, {"APP_ID": "7001", "AUTHORITY_ENABLED": "false"}),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            self.assertEqual(controller.main(), 2)
+        github.assert_not_called()
+        self.assertIn("controller is inactive", stderr.getvalue())
 
     def test_target_binds_same_repository_and_main_base(self):
         self.assertEqual(controller.validate_candidate(pr(), 23, REPOSITORY)["head_sha"], HEAD)
@@ -464,7 +539,7 @@ class ControllerPolicyTests(unittest.TestCase):
         self.assertNotIn("\n  pull_request:", workflow)
         self.assertIn("refs/heads/main", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
-        self.assertIn("ref: 3d33ec49e9a9b0028831a535e22614575cbfb5a3", workflow)
+        self.assertNotIn("trusted/solverskills", workflow)
         self.assertNotIn("ref: ${{ github.event.pull_request.head.sha }}", workflow)
         self.assertIn("secrets.APP_PRIVATE_KEY", workflow)
         self.assertIn("steps.activation.outputs.active == 'true'", workflow)
@@ -479,6 +554,11 @@ class ControllerPolicyTests(unittest.TestCase):
         self.assertNotIn("GITHUB_TOKEN:", update_job)
         self.assertNotIn("\n      checks: write\n", update_job)
         self.assertNotIn("trusted/solverskills", update_job)
+        self.assertLess(
+            update_job.index("python src/controller.py --update-preflight"),
+            update_job.index("id: update-app-token"),
+        )
+        self.assertEqual(update_job.count("CONTROLLER_UPDATES_ENABLED: ${{ vars.CONTROLLER_UPDATES_ENABLED }}"), 2)
 
 
 class ControllerUpdateAuthorizationTests(unittest.TestCase):

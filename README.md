@@ -7,12 +7,14 @@ requests, run candidate code, or accept a check based on its name alone.
 
 ## Current status
 
-The controller is disabled. No GitHub App is installed, and no App ID or
-private key is configured. The repository is currently public; the
-`approval-authority` environment is restricted to `main`, but its secret set
-is empty. Its active ruleset requires pull requests and disallows bypass, but
-does not yet require a status check. Consequently this prototype is not an
-operational approval authority and must not replace any Solverskills rule.
+The versioned controller policy is disabled and its App ID is unset. At the
+last administrative readback, the repository was public, the
+`approval-authority` environment was restricted to `main`, and its secret set
+was empty. The active ruleset required pull requests, disallowed bypass, and
+required the `Governance tests` GitHub Actions check. Recheck installation,
+environment and ruleset state before any administrative action. This prototype
+is not an operational approval authority and must not replace any Solverskills
+rule.
 
 ## Trust boundaries
 
@@ -20,17 +22,15 @@ operational approval authority and must not replace any Solverskills rule.
   `workflow_dispatch` or a bounded scheduled reconciliation.
 - The target pull request is read as GitHub API data. The controller does not
   check out, import, build, or execute its head.
-- Review policy is versioned here. The existing Solverskills collector and
-  review verifier are read from the immutable commit in
-  `policy/controller.json`, never from the target pull request.
-- The controller deliberately does not call the pinned verifier's
-  `prepare()` wrapper: that wrapper compares its own `TRUSTED_PATHS` against
-  copies in the product PR base. Instead, it composes the pinned
-  verifier's API, target, source-freeze, evidence, and reconciliation
-  primitives directly. Product-base validator bytes are not an authority
-  input. The product-base session-policy digest is retained only as part of
-  the reviewed identity; the separately pinned governance policy is the
-  authority used to validate the operator review.
+- Review and evidence policy are versioned here. `policy/evidence-policy.json`
+  fixes the required checks, source limits, candidate command and isolation
+  contract. Collection authenticates the PR, issue, base, HEAD, preview,
+  trees and file inventory through the API; it never imports product
+  validators or reads authority policy from the product base.
+- Candidate execution, when enabled for a collection job, is physically
+  separate from the authorization job and has no approval credentials,
+  network access or write permissions. The authorizer revalidates the
+  packet's exact identity, policy digest, run and attempt before publishing.
 - When installed and explicitly enabled, the dedicated GitHub App will emit
   `SolverIT Independent Approval (exact SHA)`. Its token is short-lived and
   scoped to the target repository. Secrets belong only to the
@@ -48,6 +48,12 @@ decision. The controller re-reads review history, evidence, base, HEAD,
 preview and tree before publishing. Without a webhook, revocation cannot be
 observed instantaneously; the ruleset must remain unmigrated unless the
 operational procedure and race limitations have been independently accepted.
+Decisions are durable and explicitly revocable. A failure in identification,
+collection, revalidation, policy, evidence, controller execution or authority
+availability makes the decision unusable. If the GitHub API is unavailable,
+the controller may be unable to revoke an already visible check immediately;
+the integration barrier must therefore revalidate the durable decision and
+exact identity instead of trusting a green historical check.
 
 Reconciliation is serialized, caps the number of open pull requests, and
 never repeats an uncertain Check API write blindly. The App check is attached
@@ -65,7 +71,11 @@ token from the dedicated App scoped to this repository. The repository
 `GITHUB_TOKEN` has no Checks write permission. It reads the exact PR
 base/HEAD, Git trees and changed-file inventory through the API; candidate
 files are never checked out or executed. The operator must explicitly set
-`authorize_controller_update=true`.
+`authorize_controller_update=true`. The separate environment variable
+`CONTROLLER_UPDATES_ENABLED` must also be exactly `true`; otherwise the
+workflow fails before minting an App token. It is unset by default and is
+independent of the product approval switch, so maintenance can be enabled
+separately after administrative authorization.
 
 The latest immutable PR comment must start with
 `SOLVERIT_CONTROLLER_UPDATE_REVIEW_V1` and contain a JSON report binding the
@@ -80,21 +90,23 @@ check is an explicit administrative authorization, not the product App check
 or proof of a second reviewer.
 
 The authorization route is implemented and locally tested, but the
-administrative ruleset does **not yet require** that check or the CI check.
-Only the observed technical CI check should be made mandatory for the initial
-controller PR. The initial App installation is a separate, explicitly
-authorized administrative operation after independent review; it must not
-wait for the update-authorization check to exist. Keep the controller and
-`AUTHORITY_ENABLED` inactive during that installation, use minimum App
-permissions, and read back the installation and environment before any
-activation. The App must be installed on `solverit-governance` with Checks
+administrative ruleset requires the technical CI check but does **not yet
+require** the update-authorization check. The initial App installation is a
+separate, explicitly authorized administrative operation after independent
+review; it must not wait for the update-authorization check to exist. Keep the controller and
+`AUTHORITY_ENABLED` and `CONTROLLER_UPDATES_ENABLED` inactive during that
+installation, use minimum App permissions, and read back the installation and
+environment before any activation. The App must be installed on `solverit-governance` with Checks
 write and read-only repository access before either App-emitted check path can
 run.
 
 After initial installation, exercise this route on a subsequent controller
 update, authenticate its exact App emitter, and only then add
 `SolverIT Controller Update Authorization (exact SHA)` as a required
-administrative check for future updates. This check is not a prerequisite for
+administrative check for future updates, after establishing an independently
+reviewed recovery procedure for an unavailable or defective authorizer. A
+reviewed revert through the same required check alone cannot recover from an
+authorizer that cannot emit that check. This check is not a prerequisite for
 the initial installation or initial controller merge. Product authority
 activation and Solverskills ruleset migration still require separate
 operational proof and independent review. Each merged commit SHA is the
