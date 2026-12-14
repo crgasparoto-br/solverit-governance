@@ -15,7 +15,7 @@ from .controller import (
     Blocked, CHECK_NAME, check_origin_matches, ensure_pending_check, finish_check,
     strict_json,
 )
-from .decision_ledger import DIGEST, SHA, UNRESOLVED
+from .decision_ledger import DIGEST, SHA, UNRESOLVED, integration_blocked, review_observation_pending
 from .m2_transport import ADMIN, ROOT, Context, admin_policy, positive, require, target
 from .m3_review import collect_input, operator_policy, verify_live
 from .m4_record import decision_for, event
@@ -193,6 +193,19 @@ def outcome(state, pull, **fields):
             "pull_request": pull, **fields}
 
 
+def confirmed_outcome(pull, head, attempt, review_state):
+    """Keep merge fact separate from review uncertainty in the signed history."""
+    if attempt.get("invalidation"):
+        state, review_state = "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION", "INVALIDATED"
+    elif review_observation_pending(attempt) or review_state == "UNKNOWN":
+        state, review_state = "MERGE_CONFIRMED_REVIEW_UNKNOWN", "UNKNOWN"
+    else:
+        require(review_state == "UNCHANGED_OBSERVED", "review observation is not complete")
+        state = "MERGE_CONFIRMED"
+    return outcome(state, pull, merge_sha=attempt["resolution"]["merge_sha"],
+                   ledger_head=head, review_state=review_state)
+
+
 def reconcile_sent(api, ledger, pull, *, response_sha=None):
     """Reconcile actual merge and review observations; never send a merge."""
     positive(pull)
@@ -211,10 +224,7 @@ def reconcile_sent(api, ledger, pull, *, response_sha=None):
             final = states[pull]["integration"]
             require(final["reservation"] == reservation and final["state"] == "merge_confirmed",
                     "confirmed integration changed during follow-up")
-            invalidated = bool(final.get("invalidation"))
-            return outcome("MERGE_CONFIRMED_WITH_PENDING_INVALIDATION" if invalidated else "MERGE_CONFIRMED",
-                           pull, merge_sha=final["resolution"]["merge_sha"], ledger_head=final_head,
-                           review_state="INVALIDATED" if invalidated else review_state)
+            return confirmed_outcome(pull, final_head, final, review_state)
         # Read actual review even if the send acknowledgement was lost or the
         # PR is not yet merged. A deleted or edited comment must not disappear
         # simply because a generic review worker refuses a consumed decision.
@@ -251,10 +261,7 @@ def reconcile_sent(api, ledger, pull, *, response_sha=None):
         final = states[pull]["integration"]
         require(final["reservation"] == reservation and final["state"] == "merge_confirmed",
                 "integration settlement changed")
-        invalidated = bool(final.get("invalidation"))
-        return outcome("MERGE_CONFIRMED_WITH_PENDING_INVALIDATION" if invalidated else "MERGE_CONFIRMED",
-                       pull, merge_sha=merged_sha, ledger_head=head,
-                       review_state="INVALIDATED" if invalidated else review_state)
+        return confirmed_outcome(pull, head, final, review_state)
     except OPERATION_ERRORS:
         # An unreadable review is not proof of deletion or of continued validity.
         # Leave an unresolved send or missing follow-up available for readback;
@@ -280,7 +287,7 @@ def execute_candidate(product_api, rules_api, check_api, merge_api,
     pull = positive(context.pull_number)
     comment_id = positive(comment_id)
     head, states, _ = ledger.read()
-    require(not any((state.get("integration") or {}).get("state") in UNRESOLVED
+    require(not any(integration_blocked(state.get("integration") or {})
                     for state in states.values()), "an integration outcome remains unresolved")
     observed = reconcile_current(product_api, ledger, context, artifact_id, raw)
     require(observed["state"] == "CURRENT_OBSERVED" and observed["watermark"] == comment_id,

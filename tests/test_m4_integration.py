@@ -372,17 +372,153 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.api.merge_sends, 1)
 
     def test_uncertain_invalidation_write_never_becomes_clean_success(self):
-        def invalidate_without_ack():
-            self.fixture.api.comments.clear()
-            self.base.git.fail_before_write = True
-        self.api.on_merge_send = invalidate_without_ack
-        result = self.execute()
+        self.api.on_merge_send = lambda: self.fixture.api.comments.clear()
+        append = self.ledger.append
+
+        def fail_invalidation(row, **kwargs):
+            if row["kind"] == "review_invalidated":
+                self.base.git.fail_before_write = True
+            return append(row, **kwargs)
+
+        with patch.object(self.ledger, "append", side_effect=fail_invalidation):
+            result = self.execute()
         self.assertEqual(result["state"], "MERGE_OUTCOME_UNKNOWN")
         self.assertEqual(result["review_state"], "UNKNOWN")
         self.assertEqual(self.state()["integration"]["state"], "sending")
         self.assertNotIn("invalidation", self.state()["integration"])
+        self.assertIn("review_observation", self.state()["integration"])
         self.base.git.fail_before_write = False
         self.assertEqual(self.scan()["results"][0]["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def restart_ledger(self):
+        self.ledger = type(self.ledger)(self.base.git, genesis=self.ledger.genesis,
+                                       keys=self.base.keys)
+
+    def test_observed_supersession_with_failed_persistence_cannot_recover_as_clean_success(self):
+        def supersede():
+            row = self.fixture.api.comments[0]
+            self.fixture.api.comments.append({**row, "id": 51,
+                "url": row["url"].replace("/50", "/51")})
+        self.api.on_merge_send = supersede
+        append = self.ledger.append
+        observed = []
+
+        def fail_after_observation(row, **kwargs):
+            if row["kind"] == "review_invalidated":
+                marker = self.state()["integration"]["review_observation"]
+                self.assertEqual(marker["kind"], "review_observation_started")
+                self.assertEqual(marker["reservation_operation"], row["reservation_operation"])
+                observed.append(row["observed_comment_id"])
+                self.base.git.fail_before_write = True
+            return append(row, **kwargs)
+
+        with patch.object(self.ledger, "append", side_effect=fail_after_observation):
+            first = self.execute()
+        self.assertEqual(observed, [51])
+        self.assertEqual(first["state"], "MERGE_OUTCOME_UNKNOWN")
+        pending = self.state()["integration"]["review_observation"]
+        self.assertNotIn("invalidation", self.state()["integration"])
+
+        # The evidence is gone before a different runner reads the ledger.
+        self.fixture.api.comments.pop()
+        self.base.git.fail_before_write = False
+        self.restart_ledger()
+        recovered = self.scan()["results"][0]
+        self.assertEqual(recovered["state"], "MERGE_CONFIRMED_REVIEW_UNKNOWN")
+        self.assertEqual(recovered["review_state"], "UNKNOWN")
+        self.assertEqual(self.state()["integration"]["review_observation"], pending)
+        self.assertNotIn("review_followup", self.state()["integration"])
+        self.assertNotIn("invalidation", self.state()["integration"])
+        # No knowledge of comment 51 is fabricated from the remaining API.
+        self.assertEqual(self.state()["watermark"], 50)
+        self.assertEqual(self.scan()["results"][0]["state"], "MERGE_CONFIRMED_REVIEW_UNKNOWN")
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            self.execute()
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_lost_merge_ack_with_actual_invalidation_is_not_clean_success(self):
+        self.api.merge_mode = "lost_ack"
+        self.api.on_merge_send = lambda: self.fixture.api.comments.clear()
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED_WITH_PENDING_INVALIDATION")
+        self.assertEqual(self.state()["integration"]["invalidation"]["reason"], "review_missing")
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_observation_start_failure_prevents_external_review_read(self):
+        pages = self.api.pages
+        reads = []
+
+        def after_send():
+            self.base.git.fail_before_write = True
+            def track(path, *, field=None):
+                if path.endswith("/issues/22/comments"):
+                    reads.append(path)
+                return pages(path, field=field)
+            self.api.pages = track
+
+        self.api.on_merge_send = after_send
+        self.assertEqual(self.execute()["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(reads, [])
+        self.assertNotIn("review_observation", self.state()["integration"])
+        self.base.git.fail_before_write = False
+        self.assertEqual(self.scan()["results"][0]["state"], "MERGE_CONFIRMED")
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_lost_observation_start_ack_does_not_permit_inspection_or_clean_recovery(self):
+        append = self.ledger.append
+        pages = self.api.pages
+        reads = []
+
+        def track_after_send():
+            def track(path, *, field=None):
+                if path.endswith("/issues/22/comments"):
+                    reads.append(path)
+                return pages(path, field=field)
+            self.api.pages = track
+
+        def lose_start(row, **kwargs):
+            if row["kind"] == "review_observation_started":
+                self.base.git.uncertain = True
+            return append(row, **kwargs)
+
+        self.api.on_merge_send = track_after_send
+        with patch.object(self.ledger, "append", side_effect=lose_start):
+            self.assertEqual(self.execute()["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(reads, [])
+        pending = self.state()["integration"]["review_observation"]
+        self.base.git.uncertain = False
+        self.restart_ledger()
+        self.assertEqual(self.scan()["results"][0]["state"], "MERGE_CONFIRMED_REVIEW_UNKNOWN")
+        self.assertEqual(self.state()["integration"]["review_observation"], pending)
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_failed_followup_after_prior_clean_observation_retains_uncertainty(self):
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED")
+        # Complete the finite follow-up first. A later explicit recovery must
+        # not disappear from scan if its new observation fails to persist.
+        self.assertEqual(self.scan()["results"][0]["state"], "MERGE_CONFIRMED")
+        row = self.fixture.api.comments[0]
+        self.fixture.api.comments.append({**row, "id": 51,
+            "url": row["url"].replace("/50", "/51")})
+        append = self.ledger.append
+        observed = []
+
+        def fail_invalidation(value, **kwargs):
+            if value["kind"] == "review_invalidated":
+                observed.append(value["observed_comment_id"])
+                self.base.git.fail_before_write = True
+            return append(value, **kwargs)
+
+        with patch.object(self.ledger, "append", side_effect=fail_invalidation):
+            self.assertEqual(reconcile_sent(self.api, self.ledger, 22)["state"],
+                             "MERGE_CONFIRMED_REVIEW_UNKNOWN")
+        self.assertEqual(observed, [51])
+        pending = self.state()["integration"]["review_observation"]
+        self.fixture.api.comments.pop()
+        self.base.git.fail_before_write = False
+        self.restart_ledger()
+        self.assertEqual(self.scan()["results"][0]["state"], "MERGE_CONFIRMED_REVIEW_UNKNOWN")
+        self.assertEqual(self.state()["integration"]["review_observation"], pending)
         self.assertEqual(self.api.merge_sends, 1)
 
     def test_uncertain_send_fence_never_sends_and_remains_unresolved(self):

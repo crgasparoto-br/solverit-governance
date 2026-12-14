@@ -20,6 +20,15 @@ MAX_EVENT_BYTES = 4096
 UNRESOLVED = frozenset({"reserved", "sending"})
 
 
+def review_observation_pending(attempt):
+    """An unfinished observation is uncertainty, not a fresh approval."""
+    return bool(attempt.get("review_observation") and not attempt.get("invalidation"))
+
+
+def integration_blocked(attempt):
+    return attempt.get("state") in UNRESOLVED or review_observation_pending(attempt)
+
+
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise Blocked(message)
@@ -52,6 +61,9 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         "review_invalidated": {"reservation_operation", "reason", "observed_comment_id",
                                "observed_review_sha256"},
         "review_followup": {"reservation_operation", "review_sha256"},
+        "review_observation_started": {"reservation_operation", "observation_nonce"},
+        "review_observation_completed": {"reservation_operation", "observation_operation",
+                                         "review_sha256"},
     }
     locator = {"admin_sha", "evidence_run", "evidence_attempt", "artifact_id"}
     delivery = locator if kind == "decision" and locator & set(event) else set()
@@ -78,8 +90,8 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
                  "invalid signed evidence locator")
     _require(comment >= current["watermark"], "review watermark cannot decrease")
     attempt = current.get("integration") or {}
-    _require(kind != "decision" or attempt.get("state") not in UNRESOLVED,
-             "a new decision cannot replace an unresolved integration")
+    _require(kind != "decision" or not integration_blocked(attempt),
+             "a new decision cannot replace an unresolved integration or review observation")
     if kind == "decision":
         if version == 2:
             _require(current["watermark"] == comment and current["status"] == "observed"
@@ -117,7 +129,7 @@ def apply_integration_event(state, current, event):
                          for k in ("decision_operation", "attempt_nonce"))
                  and type(event["executor_actor_id"]) is int and event["executor_actor_id"] > 0,
                  "invalid integration reservation")
-        _require(not any((item.get("integration") or {}).get("state") in UNRESOLVED
+        _require(not any(integration_blocked(item.get("integration") or {})
                          for item in state.values()), "an integration outcome remains unresolved")
         decision = current.get("decision") or {}
         _require(current["status"] == "decided" and current["watermark"] == event["comment_id"]
@@ -134,6 +146,27 @@ def apply_integration_event(state, current, event):
     _require(event["comment_id"] == reservation.get("comment_id")
              and event["reservation_operation"] == reservation.get("operation"),
              "integration event does not match the exact reservation")
+    if kind == "review_observation_started":
+        _require(attempt.get("state") in {"sending", "merge_confirmed"}
+                 and not attempt.get("invalidation") and not attempt.get("review_observation")
+                 and type(event["observation_nonce"]) is str
+                 and OPERATION.fullmatch(event["observation_nonce"]),
+                 "review observation is already pending or integration is ineligible")
+        attempt["review_observation"] = event.copy()
+        return
+    if kind == "review_observation_completed":
+        pending = attempt.get("review_observation") or {}
+        _require(attempt.get("state") in {"sending", "merge_confirmed"}
+                 and not attempt.get("invalidation")
+                 and pending.get("operation") == event["observation_operation"]
+                 and type(event["observation_operation"]) is str
+                 and OPERATION.fullmatch(event["observation_operation"])
+                 and _digest(event["review_sha256"])
+                 and event["review_sha256"] == attempt["decision"]["review_sha256"],
+                 "completion does not bind the exact pending review observation")
+        attempt["last_review_observation"] = event.copy()
+        attempt.pop("review_observation")
+        return
     if kind == "review_invalidated":
         _require(attempt.get("state") in {"sending", "merge_confirmed"}
                  and not attempt.get("invalidation"), "integration already invalidated or not sent")
@@ -151,6 +184,7 @@ def apply_integration_event(state, current, event):
         return
     if kind == "review_followup":
         _require(attempt.get("state") == "merge_confirmed" and not attempt.get("invalidation")
+                 and not review_observation_pending(attempt)
                  and not attempt.get("review_followup")
                  and _digest(event["review_sha256"])
                  and event["review_sha256"] == attempt["decision"]["review_sha256"],

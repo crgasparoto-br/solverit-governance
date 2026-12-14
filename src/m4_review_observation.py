@@ -7,6 +7,8 @@ change is never proof that no intervening change occurred.
 """
 from __future__ import annotations
 
+import secrets
+
 from .m2_transport import digest, positive, require
 from .m3_review import PREFIX, load_pinned, operator_policy
 from .m4_record import event
@@ -91,17 +93,32 @@ def inspect_review(api, reservation, decision):
 
 
 def observe_after_send(api, ledger, attempt, *, followup=False):
-    """Inspect actual comments and append a precise signed event if necessary.
+    """A clean observation requires a new, acknowledged signed start and finish.
 
-    Any API/readback or ledger failure propagates as unknown, never as clean
-    success. A durable invalidation is monotonic and need not be rediscovered.
+    Only the invocation that acquired the start may complete it after its own
+    successful inspection. A restarted invocation may record a newly visible
+    invalidation, but may NEVER close an inherited unfinished observation as
+    unchanged: the original invocation could have seen now-erased evidence.
     """
-    reservation, decision = attempt["reservation"], attempt["decision"]
+    reservation = attempt["reservation"]
     pull, comment = reservation["pull_request"], reservation["comment_id"]
-    require(attempt["state"] in {"sending", "merge_confirmed"}, "integration has not started")
+    head, states, _ = ledger.read()
+    attempt = states[pull]["integration"]
+    require(attempt["reservation"] == reservation
+            and attempt["state"] in {"sending", "merge_confirmed"}, "integration has not started")
     require(not followup or attempt["state"] == "merge_confirmed", "follow-up requires confirmed merge")
     if attempt.get("invalidation"):
         return "INVALIDATED"
+
+    decision = attempt["decision"]
+    owned_start = None
+    if not attempt.get("review_observation"):
+        owned_start = event("review_observation_started", pull, comment,
+                            reservation_operation=reservation["operation"],
+                            observation_nonce=secrets.token_hex(16))
+        # No external inspection before exact, successful CAS and readback.
+        head = ledger.append(owned_start, require_new=True, expected_head=head)
+
     invalid = inspect_review(api, reservation, decision)
     if invalid is not None:
         row = event("review_invalidated", pull, comment,
@@ -111,7 +128,29 @@ def observe_after_send(api, ledger, attempt, *, followup=False):
         require(current["reservation"] == reservation and current.get("invalidation") == row,
                 "post-send invalidation was not read back")
         return "INVALIDATED"
-    if followup and not attempt.get("review_followup"):
+
+    if owned_start is None:
+        # A normal-looking comment inventory cannot erase prior uncertainty.
+        # Keep the signed marker open, even after an exact merge readback.
+        current = ledger.read()[1][pull]["integration"]
+        require(current["reservation"] == reservation, "review observation reservation changed")
+        if current.get("invalidation"):
+            return "INVALIDATED"
+        return "UNKNOWN"
+
+    completed = event("review_observation_completed", pull, comment,
+                      reservation_operation=reservation["operation"],
+                      observation_operation=owned_start["operation"],
+                      review_sha256=decision["review_sha256"])
+    ledger.append(completed, expected_head=head)
+    current = ledger.read()[1][pull]["integration"]
+    require(current["reservation"] == reservation
+            and current.get("last_review_observation") == completed
+            and not current.get("review_observation"), "review completion was not read back")
+    if current.get("invalidation"):
+        return "INVALIDATED"
+
+    if followup and not current.get("review_followup"):
         row = event("review_followup", pull, comment,
                     reservation_operation=reservation["operation"],
                     review_sha256=decision["review_sha256"])
@@ -121,4 +160,5 @@ def observe_after_send(api, ledger, attempt, *, followup=False):
                 "post-confirmation observation was not read back")
         if current.get("invalidation"):
             return "INVALIDATED"
+    require(not current.get("review_observation"), "another review observation remains pending")
     return "UNCHANGED_OBSERVED"

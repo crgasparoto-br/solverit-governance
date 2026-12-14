@@ -243,3 +243,30 @@ API remain non-transactional; no atomic cancellation is claimed. Tests
 mutate the actual REST fixture comments, including after a successful merge,
 a lost response, an unavailable API, and an unconfirmed ledger write. No
 operational pin, secret, ruleset or activation was changed.
+
+## A-001-R1 — durable uncertainty before post-send observation
+
+Every new post-send inspection is preceded by a signed, compare-and-append
+`review_observation_started` event with a unique nonce and the exact
+reservation. No comment query occurs without acknowledged start/readback.
+Only the same invocation that acquired the start may record a matching
+`review_observation_completed` after a clean inspection. A failed or
+interrupted observation leaves its marker open across runner restarts.
+A subsequent unchanged inventory cannot close an inherited marker. Recovery
+may still record a visible invalidation and authenticate the merge result,
+but absent a durable invalidation it reports `MERGE_CONFIRMED_REVIEW_UNKNOWN`
+(or an unknown send) rather than clean success. The pending marker is retained
+in scan, even if an earlier follow-up was completed, and blocks new integration
+reservations while uncertainty remains. It does not assert the unseen digest
+or numeric ID of a superseding comment whose persistence failed. If that
+comment disappears, the uncertainty itself is durable; no ID is fabricated.
+There is no automatic clearing or merge retry. A durable later invalidation
+remains a non-success result and conserves the recorded history. An
+unresolvable observation requires independently reviewed administrative
+recovery; no such override is supplied here. This is intentionally conservative
+and can block on a lost acknowledgement even without a real invalidation.
+No claim of atomicity between GitHub and the ledger is made. All policies,
+workflows and rulesets remain unchanged. Regression tests exercise vanished
+supersession after failed persistence and restart, a lost merge ACK with
+actual invalidation, failure and lost ACK of the start, and a later failed
+observation after a completed follow-up. No operational credentials are used.

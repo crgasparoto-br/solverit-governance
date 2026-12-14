@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 from .controller import Blocked, GitHub, canonical, load_policy, strict_json
-from .decision_ledger import DIGEST, REF, SHA, UNRESOLVED
+from .decision_ledger import DIGEST, REF, SHA, UNRESOLVED, integration_blocked
 from .m2_transport import ADMIN, MAX_ZIP, OPERATOR_ID, ROOT, Context, positive, require
 from .m4_backend import load_backend, open_candidate_service
 from .m4_integration import REPO, execute_candidate, load_integration, reconcile_sent, rule_digest, rule_material
@@ -228,7 +228,7 @@ def dispatch(product, rules_api, checks, merger, ledger, integration, current_sh
         for number, state in sorted(states.items()):
             integration_state = state.get("integration") or {}
             if (state.get("status") == "decided"
-                    or integration_state.get("state") in UNRESOLVED
+                    or integration_blocked(integration_state)
                     or (integration_state.get("state") == "merge_confirmed"
                         and not integration_state.get("review_followup")
                         and not integration_state.get("invalidation"))):
