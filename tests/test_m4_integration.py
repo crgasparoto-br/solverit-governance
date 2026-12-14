@@ -1,0 +1,202 @@
+import copy
+import unittest
+
+from src.controller import Blocked, CHECK_NAME
+from src.m4_integration import (
+    REPO, TECHNICAL, execute_candidate, load_integration, reconcile_sent, rule_digest,
+)
+from src.m4_record import event
+import test_m4_reconcile as fixtures
+
+
+class IntegrationApi:
+    """External REST fixture; no merge or check is sent to GitHub."""
+
+    def __init__(self, api, identity):
+        self.api = api
+        self.identity = identity
+        self.prefix = "/repos/" + REPO
+        self.app_id, self.actor_id = 7001, 7002
+        self.repo_id = 7003
+        self.required = {**TECHNICAL, CHECK_NAME: self.app_id}
+        self.checks = [
+            {"id": i + 1, "name": name, "app": {"id": app},
+             "head_sha": identity["head_sha"], "status": "completed", "conclusion": "success"}
+            for i, (name, app) in enumerate(TECHNICAL.items())
+        ]
+        self.merge_sends = 0
+        self.check_writes = 0
+        self.merge_mode = "success"
+        self.after_success_check = None
+        self.merged = False
+        self.merge_sha = "9" * 40
+        self.merge_message = None
+        common = {"source": REPO, "source_type": "Repository", "target": "branch",
+                  "enforcement": "active",
+                  "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}}}
+        self.substantive = {**copy.deepcopy(common), "id": 80, "bypass_actors": [],
+                            "rules": [{"type": "deletion"}, {"type": "non_fast_forward"},
+                                      {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge"]}},
+                                      {"type": "required_status_checks", "parameters": {
+                                          "strict_required_status_checks_policy": True,
+                                          "do_not_enforce_on_create": False,
+                                          "required_status_checks": [
+                                              {"context": name, "integration_id": app}
+                                              for name, app in self.required.items()]}}]}
+        self.exclusive = {**copy.deepcopy(common), "id": 81, "bypass_actors": [
+            {"actor_id": self.app_id, "actor_type": "Integration", "bypass_mode": "pull_request"}],
+                          "rules": [{"type": "update"}]}
+
+    def policy(self):
+        return {**load_integration(), "enabled": True, "product_repository_id": self.repo_id,
+                "approval_app_id": self.app_id, "executor_actor_id": self.actor_id,
+                "substantive_ruleset_id": 80, "exclusive_ruleset_id": 81,
+                "substantive_ruleset_sha256": rule_digest(self.substantive),
+                "exclusive_ruleset_sha256": rule_digest(self.exclusive)}
+
+    def request(self, path, *, method="GET", data=None):
+        if path == self.prefix:
+            return {**self.api.request(path), "id": self.repo_id, "full_name": REPO,
+                    "allow_auto_merge": False, "allow_merge_commit": True}
+        if path == f"{self.prefix}/rulesets/80":
+            return copy.deepcopy(self.substantive)
+        if path == f"{self.prefix}/rulesets/81":
+            return copy.deepcopy(self.exclusive)
+        if path == f"{self.prefix}/git/ref/heads/main":
+            return {"ref": "refs/heads/main", "object": {"sha": self.identity["base_sha"]}}
+        if path == f"{self.prefix}/pulls/22" and method == "GET":
+            result = {**self.api.request(path), "mergeable": True}
+            if self.merged:
+                result.update(state="closed", merged=True, merged_by={"id": self.actor_id},
+                              merge_commit_sha=self.merge_sha)
+            return result
+        if path == f"{self.prefix}/git/commits/{self.merge_sha}" and self.merged:
+            tree = "8" * 40 if self.merge_mode == "wrong_tree" else self.identity["tree_sha"]
+            return {"sha": self.merge_sha, "parents": [{"sha": self.identity["base_sha"]},
+                                                        {"sha": self.identity["head_sha"]}],
+                    "tree": {"sha": tree}, "message": self.merge_message}
+        if path == f"{self.prefix}/check-runs" and method == "POST":
+            self.check_writes += 1
+            row = {**data, "id": 99, "app": {"id": self.app_id}, "conclusion": None}
+            self.checks.append(row)
+            return copy.deepcopy(row)
+        if path == f"{self.prefix}/check-runs/99":
+            row = next(row for row in self.checks if row["id"] == 99)
+            if method == "PATCH":
+                self.check_writes += 1
+                row.update(copy.deepcopy(data))
+                if row.get("conclusion") == "success" and self.after_success_check:
+                    self.after_success_check()
+            return copy.deepcopy(row)
+        if path == f"{self.prefix}/pulls/22/merge" and method == "PUT":
+            self.merge_sends += 1
+            assert data["sha"] == self.identity["head_sha"] and data["merge_method"] == "merge"
+            self.merge_message = data["commit_message"]
+            if self.merge_mode == "unknown_no_effect":
+                raise OSError("transport outcome unknown")
+            self.merged = True
+            if self.merge_mode == "lost_ack":
+                raise OSError("transport outcome unknown")
+            return {"merged": True, "sha": self.merge_sha}
+        if method != "GET" or data is not None:
+            raise AssertionError("unexpected external write")
+        return self.api.request(path)
+
+    def pages(self, path, *, field=None):
+        if path == f"{self.prefix}/rules/branches/main":
+            return [{**copy.deepcopy(rule), "ruleset_id": row["id"],
+                     "ruleset_source": row["source"], "ruleset_source_type": row["source_type"]}
+                    for row in (self.substantive, self.exclusive) for rule in row["rules"]]
+        if path.startswith(f"{self.prefix}/commits/") and "/check-runs?" in path:
+            return copy.deepcopy(self.checks)
+        return self.api.pages(path, field=field)
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        base = fixtures.M4ReconciliationTests("test_current_decision_is_revalidated_without_writing_a_new_one")
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        self.base = base
+        self.ledger = base.ledger
+        self.fixture = base.fixture
+        self.api = IntegrationApi(self.fixture.api, self.fixture.identity)
+        self.policy = self.api.policy()
+
+    def execute(self):
+        f = self.fixture
+        return execute_candidate(self.api, self.api, self.api, self.api, self.ledger,
+                                 self.policy, f.context, 40, f.raw, 50)
+
+    def state(self):
+        return self.ledger.read()[1][22]
+
+    def test_real_m2_m3_ledger_and_check_path_consumes_exactly_once(self):
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED")
+        self.assertEqual(self.api.merge_sends, 1)
+        self.assertEqual(self.state()["status"], "consumed")
+        self.assertEqual(self.state()["integration"]["state"], "merge_confirmed")
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_lost_merge_ack_only_reconciles_exact_material(self):
+        self.api.merge_mode = "lost_ack"
+        self.assertEqual(self.execute()["state"], "MERGE_CONFIRMED")
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_unknown_merge_never_retries_even_in_new_invocation(self):
+        self.api.merge_mode = "unknown_no_effect"
+        self.assertEqual(self.execute()["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(self.state()["integration"]["state"], "reserved")
+        self.assertEqual(reconcile_sent(self.api, self.ledger, 22)["state"], "MERGE_OUTCOME_UNKNOWN")
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            self.execute()
+        self.assertEqual(self.api.merge_sends, 1)
+
+    def test_wrong_result_tree_keeps_reservation_unresolved(self):
+        self.api.merge_mode = "wrong_tree"
+        self.assertEqual(self.execute()["state"], "MERGE_OUTCOME_UNKNOWN")
+        self.assertEqual(self.state()["integration"]["state"], "reserved")
+
+    def test_lost_reservation_ack_never_sends_check_or_merge(self):
+        self.base.git.uncertain = True
+        with self.assertRaisesRegex(Blocked, "reservation write outcome uncertain"):
+            self.execute()
+        self.assertEqual(self.api.merge_sends, 0)
+        self.assertEqual(self.api.check_writes, 0)
+        self.assertEqual(self.state()["integration"]["state"], "reserved")
+
+    def test_review_deleted_after_check_success_blocks_send(self):
+        self.api.after_success_check = lambda: self.fixture.api.comments.clear()
+        self.assertEqual(self.execute()["state"], "BLOCKED_BEFORE_SEND")
+        self.assertEqual(self.api.merge_sends, 0)
+        self.assertEqual(self.state()["integration"]["state"], "aborted_before_send")
+        self.assertEqual(self.api.checks[-1]["conclusion"], "failure")
+
+    def test_ruleset_without_bypass_readback_is_not_empty_bypass(self):
+        self.api.substantive.pop("bypass_actors")
+        with self.assertRaisesRegex(ValueError, "incomplete ruleset"):
+            self.execute()
+        self.assertEqual(self.api.check_writes, 0)
+        self.assertEqual(self.api.merge_sends, 0)
+
+    def test_old_green_check_alone_cannot_resurrect_revoked_review(self):
+        self.api.checks.append({"id": 55, "name": CHECK_NAME, "app": {"id": self.api.app_id},
+                                "head_sha": self.fixture.identity["head_sha"],
+                                "status": "completed", "conclusion": "success"})
+        self.ledger.append(event("revoke", 22, 50))
+        with self.assertRaisesRegex(ValueError, "no current"):
+            self.execute()
+        self.assertEqual(self.api.merge_sends, 0)
+
+    def test_inactive_default_never_calls_external_api(self):
+        self.policy = load_integration()
+        with self.assertRaisesRegex(ValueError, "inactive"):
+            self.execute()
+        self.assertEqual(self.api.check_writes, 0)
+        self.assertEqual(self.api.merge_sends, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

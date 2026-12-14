@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "repository": "crgasparoto-br/solverskills",
+  "base_ref": "main",
+  "product_repository_id": null,
+  "approval_app_id": null,
+  "executor_actor_id": null,
+  "substantive_ruleset_id": null,
+  "substantive_ruleset_sha256": null,
+  "exclusive_ruleset_id": null,
+  "exclusive_ruleset_sha256": null
+}

@@ -42,17 +42,29 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
     kind = event.get("kind")
     version = event.get("version")
     extra = {"identity_sha256", "policy_sha256", "evidence_sha256", "review_sha256"}
-    fields = extra if kind == "decision" else ({"review_sha256"} if version == 2 and kind == "observe" else set())
+    integration_fields = {
+        "reserve": {"decision_operation", "attempt_nonce", "identity_sha256", "base_sha",
+                    "head_sha", "tree_sha", "merge_preview_sha", "executor_actor_id"},
+        "merge_confirmed": {"reservation_operation", "merge_sha"},
+        "aborted_before_send": {"reservation_operation"},
+    }
+    fields = (extra if kind == "decision" else
+              {"review_sha256"} if version == 2 and kind == "observe" else
+              integration_fields.get(kind, set()))
     _require(set(event) == common | fields, "invalid ledger event fields")
     _require(type(event["version"]) is int and event["version"] in {1, 2}
              and type(event["operation"]) is str and OPERATION.fullmatch(event["operation"]) is not None
-             and type(kind) is str and kind in {"decision", "observe", "revoke"}
+             and type(kind) is str and (kind in {"decision", "observe", "revoke"}
+                                        or version == 2 and kind in integration_fields)
              and type(event["pull_request"]) is int and event["pull_request"] > 0
              and type(event["comment_id"]) is int and event["comment_id"] > 0,
              "invalid ledger event")
-    _require(all(_digest(event[name]) for name in fields), "invalid event digest")
     number, comment = event["pull_request"], event["comment_id"]
     current = state.setdefault(number, {"watermark": 0, "status": "empty", "decision": None})
+    if kind in integration_fields:
+        apply_integration_event(state, current, event)
+        return
+    _require(all(_digest(event[name]) for name in fields), "invalid event digest")
     _require(comment >= current["watermark"], "review watermark cannot decrease")
     if kind == "decision":
         if version == 2:
@@ -74,6 +86,40 @@ def apply_event(state: dict[int, dict[str, Any]], event: dict[str, Any]) -> None
         current["decision"] = None
         current["status"] = "revoked"
     current["watermark"] = comment
+
+
+def apply_integration_event(state, current, event):
+    """One globally unresolved send slot. Resolution never lowers the review watermark."""
+    kind = event["kind"]
+    if kind == "reserve":
+        _require(all(_sha(event[k]) for k in ("base_sha", "head_sha", "tree_sha", "merge_preview_sha"))
+                 and _digest(event["identity_sha256"])
+                 and all(type(event[k]) is str and OPERATION.fullmatch(event[k])
+                         for k in ("decision_operation", "attempt_nonce"))
+                 and type(event["executor_actor_id"]) is int and event["executor_actor_id"] > 0,
+                 "invalid integration reservation")
+        _require(not any((item.get("integration") or {}).get("state") == "reserved"
+                         for item in state.values()), "an integration outcome remains unresolved")
+        decision = current.get("decision") or {}
+        _require(current["status"] == "decided" and current["watermark"] == event["comment_id"]
+                 and decision.get("operation") == event["decision_operation"]
+                 and decision.get("identity_sha256") == event["identity_sha256"],
+                 "integration reservation requires the current exact decision")
+        current["integration"] = {"state": "reserved", "reservation": event.copy(),
+                                  "decision": decision.copy()}
+        current["status"] = "consumed"
+        current["decision"] = None
+        return
+    attempt = current.get("integration") or {}
+    reservation = attempt.get("reservation") or {}
+    _require(attempt.get("state") == "reserved"
+             and event["comment_id"] == reservation.get("comment_id")
+             and event["reservation_operation"] == reservation.get("operation"),
+             "integration resolution does not match an unresolved reservation")
+    if kind == "merge_confirmed":
+        _require(_sha(event["merge_sha"]), "invalid confirmed merge SHA")
+    attempt["state"] = kind
+    attempt["resolution"] = event.copy()
 
 
 class GitDecisionLedger:
@@ -149,13 +195,16 @@ class GitDecisionLedger:
         _require(self.head() == head, "ledger ref changed during replay")
         return head, state, operations
 
-    def append(self, event: dict[str, Any]) -> str:
+    def append(self, event: dict[str, Any], *, require_new: bool = False,
+               expected_head: str | None = None) -> str:
         head, state, operations = self.read()
+        _require(expected_head is None or head == expected_head, "ledger changed before append")
         _require(type(event) is dict, "ledger event must be an object")
         operation = event.get("operation")
         _require(type(operation) is str and OPERATION.fullmatch(operation) is not None,
                  "invalid ledger operation ID")
         if operation in operations:
+            _require(not require_new, "integration reservation already exists")
             _require(operations[operation] == event, "ledger operation ID was reused")
             return head
         _require(len(operations) < MAX_EVENTS, "ledger history exceeds its bound")
@@ -175,11 +224,19 @@ class GitDecisionLedger:
         new_head = commit.get("sha")
         _require(_sha(new_head) and new_head != head, "created ledger commit is malformed")
         try:
-            self.api.request(f"{self.prefix}/git/refs/heads/{REF}", method="PATCH",
-                             data={"sha": new_head, "force": False})
+            response = self.api.request(f"{self.prefix}/git/refs/heads/{REF}", method="PATCH",
+                                        data={"sha": new_head, "force": False})
         except (ValueError, OSError, subprocess.SubprocessError):
-            # Do not retry an uncertain write. Re-read the authenticated history once.
-            pass
+            # A reserve is an irreversible send fence: uncertain acknowledgement
+            # never gives this process permission to send, even if it was committed.
+            if require_new:
+                raise Blocked("reservation write outcome uncertain; no integration send") from None
+            response = None
+        if require_new:
+            _require(isinstance(response, dict) and (response.get("object") or {}).get("sha") == new_head,
+                     "reservation acknowledgement differs")
         observed_head, _, observed = self.read()
+        if require_new:
+            _require(observed_head == new_head, "reservation changed before exact readback")
         _require(observed.get(operation) == event, "ledger write conflicted or has uncertain outcome")
         return observed_head
