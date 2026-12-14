@@ -64,6 +64,15 @@ def verify_wheels(directory: Path, expected: set[str]) -> None:
         raise ValueError("wheelhouse is incomplete")
 
 
+def seal_wheels(directory: Path, expected: set[str]) -> None:
+    # The later candidate container runs as UID 65534. Its wheelhouse mount
+    # must be readable even though staging ran under the host user's UID.
+    verify_wheels(directory, expected)
+    for file in directory.iterdir():
+        file.chmod(0o444)
+    directory.chmod(0o555)
+
+
 def stage_command(directory: Path, uid: int, gid: int) -> list[str]:
     if uid <= 0:
         raise ValueError("dependency staging must run as a non-root user")
@@ -101,7 +110,7 @@ def main() -> int:
     command = stage_command(directory, os.geteuid(), os.getegid())
     directory.mkdir(mode=0o700)
     subprocess.run(command, check=True, timeout=600)
-    verify_wheels(directory, expected)
+    seal_wheels(directory, expected)
     print(f"Verified wheelhouse: {len(expected)} pinned wheel digests")
     return 0
 

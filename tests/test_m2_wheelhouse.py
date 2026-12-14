@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from src.m2_wheelhouse import (
-    IMAGE, LOCKS, stage_command, verified_lock_hashes, verify_wheels,
+    IMAGE, LOCKS, seal_wheels, stage_command, verified_lock_hashes, verify_wheels,
 )
 
 
@@ -43,6 +43,19 @@ class M2WheelhouseTests(unittest.TestCase):
             (root / "extra.txt").write_bytes(payload)
             with self.assertRaises(ValueError):
                 verify_wheels(root, expected)
+
+    def test_sealed_wheelhouse_is_readable_by_unprivileged_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "wheels"
+            root.mkdir(mode=0o700)
+            wheel = root / "fixture.whl"
+            wheel.write_bytes(b"fixture")
+            try:
+                seal_wheels(root, {hashlib.sha256(b"fixture").hexdigest()})
+                self.assertEqual(root.stat().st_mode & 0o777, 0o555)
+                self.assertEqual(wheel.stat().st_mode & 0o777, 0o444)
+            finally:
+                root.chmod(0o700)
 
 
 if __name__ == "__main__":

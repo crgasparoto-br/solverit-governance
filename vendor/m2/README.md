@@ -15,13 +15,17 @@ blobs, uses the same pinned Linux/amd64 Python image, and stages binary
 wheels using all three hash-locked manifests. Only this dependency staging
 step requires network; no candidate source or approval credential is mounted.
 It checks the resulting wheel digests and refuses missing or extra wheels.
+After verification the wheelhouse is readable by UID 65534 and has read-only
+file/directory modes; the subsequent sandbox must also mount it read-only.
 
 On the existing non-root VPS checkout, after fetching the pinned image and
 this commit, run from the administrative repository root:
 
 ```sh
 docker pull --platform linux/amd64 docker.io/library/python@sha256:3c3ba8ad4c85eb63b7568f806434f14e33370056985da7fdf2673621cb1d7e93
-python3 src/m2_wheelhouse.py --wheelhouse "$(mktemp -d)/wheels"
+WHEELHOUSE="$(mktemp -d)/wheels"
+python3 src/m2_wheelhouse.py --wheelhouse "$WHEELHOUSE"
+printf 'Wheelhouse: %s\n' "$WHEELHOUSE"
 ```
 
 No execution of the product candidate, evidence transfer, authorization,
