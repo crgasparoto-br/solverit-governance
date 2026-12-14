@@ -10,7 +10,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -142,6 +141,13 @@ def activation_allowed(policy: dict[str, Any], enabled_setting: str, configured_
     )
 
 
+def require_product_authority_ready() -> None:
+    raise Blocked(
+        "product approval disabled: authenticated isolated evidence, durable decisions "
+        "and an enforced integration barrier are not implemented"
+    )
+
+
 def validate_update_activation(
     *, enabled_setting: str, configured_app_id: str, event_name: str,
     explicitly_authorized: str, pull_number: int,
@@ -266,7 +272,10 @@ def validate_operator_comment(
         raise Blocked("review author is not an authorized operator")
     if user.get("type") != "User" or type(comment.get("id")) is not int or comment["id"] <= watermark:
         raise Blocked("review author or comment watermark is invalid")
-    if comment.get("created_at") != comment.get("updated_at"):
+    if (
+        not isinstance(comment.get("created_at"), str) or not comment["created_at"]
+        or comment.get("created_at") != comment.get("updated_at")
+    ):
         raise Blocked("edited review is revoked")
     body = comment.get("body")
     if not isinstance(body, str) or not body.startswith(REVIEW_PREFIX):
@@ -778,6 +787,89 @@ def extract_sources(packet: dict[str, Any]) -> tuple[dict[str, str], set[str]]:
     return files, set(passed_tests)
 
 
+def verify_substantive_review(
+    comment: dict[str, Any],
+    packet: dict[str, Any],
+    operator_policy: dict[str, Any],
+    files: dict[str, str],
+    passed_tests: set[str],
+) -> dict[str, str]:
+    report = validate_operator_comment(
+        comment,
+        identity=packet["identity"],
+        controller_policy={
+            "assurance": "operator-attested-session-review",
+            "acknowledgement": "separate-context-declared-not-cryptographically-proven",
+        },
+        operator_policy=operator_policy,
+        watermark=0,
+    )
+    if "workflow_change" in report:
+        raise Blocked("workflow-change review evidence cannot yet be authenticated")
+    unsigned = {key: value for key, value in packet.items() if key != "evidence_sha256"}
+    if (
+        packet.get("evidence_sha256") != sha256(canonical(unsigned))
+        or packet.get("sources") != files
+        or type(packet.get("passed_tests")) is not list
+        or not all(isinstance(item, str) for item in packet["passed_tests"])
+        or set(packet["passed_tests"]) != passed_tests
+    ):
+        raise Blocked("review evidence packet digest, sources or test results differ")
+    requirements = packet.get("requirements")
+    rows = report["requirements"]
+    if (
+        type(requirements) is not list or not requirements
+        or any(type(item) is not dict or not isinstance(item.get("candidate_key"), str) for item in requirements)
+        or type(rows) is not list
+        or any(type(row) is not dict or not isinstance(row.get("candidate_key"), str) for row in rows)
+    ):
+        raise Blocked("canonical requirement inventory is missing or malformed")
+    keys = [item["candidate_key"] for item in requirements]
+    if len(set(keys)) != len(keys) or len(rows) != len(keys) or {row.get("candidate_key") for row in rows} != set(keys):
+        raise Blocked("review requirements do not cover the canonical inventory")
+    for row in rows:
+        if (
+            set(row) != {"candidate_key", "analysis", "sources", "controls"}
+            or not isinstance(row["analysis"], str) or len(row["analysis"].strip()) < 40
+            or type(row["sources"]) is not list or not 1 <= len(row["sources"]) <= 20
+            or type(row["controls"]) is not list or len(row["controls"]) != 3
+        ):
+            raise Blocked("requirement analysis, sources or controls are incomplete")
+        for source in row["sources"]:
+            if type(source) is not dict or set(source) != {"path", "start_line", "end_line", "sha256"}:
+                raise Blocked("invalid review source anchor")
+            path, start, end = source["path"], source["start_line"], source["end_line"]
+            if not isinstance(path, str) or path not in files or type(start) is not int or type(end) is not int:
+                raise Blocked("review source is not in the frozen inventory")
+            lines = files[path].splitlines()
+            if not 1 <= start <= end <= len(lines) or source["sha256"] != sha256(
+                "\n".join(lines[start - 1:end]).encode("utf-8")
+            ):
+                raise Blocked("review source lines or digest differ from frozen source")
+        controls = row["controls"]
+        if (
+            any(
+                type(control) is not dict or set(control) != {"kind", "test_case_id", "rationale"}
+                or not isinstance(control.get("kind"), str) or not isinstance(control.get("test_case_id"), str)
+                for control in controls
+            )
+            or {control["kind"] for control in controls} != {"positive", "negative", "regression"}
+            or len({control["test_case_id"] for control in controls}) != 3
+        ):
+            raise Blocked("distinct positive, negative and regression controls are required")
+        for control in controls:
+            if (
+                not isinstance(control["test_case_id"], str)
+                or control["test_case_id"] not in passed_tests
+                or not isinstance(control["rationale"], str)
+                or len(control["rationale"].strip()) < 25
+            ):
+                raise Blocked("review control was not passed or lacks a relevant rationale")
+    if not isinstance(report["sessions"]["implementation"], str):
+        raise Blocked("implementation provenance cannot yet be authenticated")
+    return {"fingerprint": sha256(comment["body"].encode("utf-8"))}
+
+
 def review_receipt(
     *,
     review: dict[str, Any],
@@ -873,7 +965,16 @@ class TrustedRuntime:
                 candidates = [
                     row for row in comments
                     if type(row.get("id")) is int and row["id"] > watermark
-                    and any(row.get("user") == operator for operator in operators)
+                    and type(row.get("user")) is dict
+                    and row["user"].get("type") == "User"
+                    and any(
+                        type(operator) is dict
+                        and row["user"].get("id") == operator.get("id")
+                        and isinstance(row["user"].get("login"), str)
+                        and isinstance(operator.get("login"), str)
+                        and row["user"]["login"].casefold() == operator["login"].casefold()
+                        for operator in operators
+                    )
                     and isinstance(row.get("body"), str) and row["body"].startswith(REVIEW_PREFIX)
                 ]
                 if not candidates:
@@ -885,47 +986,21 @@ class TrustedRuntime:
                 return {
                     "repository": repository, "pull_request": pull_number,
                     "id": comment.get("id"), "body_sha256": sha256(comment["body"].encode()),
+                    "user": {
+                        key: (comment.get("user") or {}).get(key)
+                        for key in ("id", "login", "type")
+                    },
+                    "created_at": comment.get("created_at"),
                     "updated_at": comment.get("updated_at"),
                 }
 
             @staticmethod
-            def verify_review(comment: dict[str, Any], _packet: dict[str, Any], _policy: dict[str, Any], _files: dict[str, str], _passed: set[str]) -> dict[str, str]:
-                return {"fingerprint": sha256(comment["body"].encode())}
+            def verify_review(comment: dict[str, Any], packet: dict[str, Any], policy: dict[str, Any], files: dict[str, str], passed: set[str]) -> dict[str, str]:
+                return verify_substantive_review(comment, packet, policy, files, passed)
 
         self.session = ReviewFacade()
 
     def collect(self, repository: str, pull_number: int, issue_number: int) -> dict[str, Any]:
-        if not hasattr(self, "policy"):
-            # Retain the constructor-level test seam used by the original
-            # offline suite; production instances always take the branch below.
-            legacy = getattr(self, "verifier", None)
-            session = getattr(self, "session", None)
-            if legacy is None or session is None:
-                raise Blocked("independent evidence collector is not bound")
-            pr = legacy.api(f"/repos/{repository}/pulls/{pull_number}")
-            base_sha = (pr.get("base") or {}).get("sha")
-            policy_path = session.POLICY_PATH
-            product_policy_raw, _ = legacy.content(repository, policy_path, base_sha)
-            identity, issue = legacy.target(repository, pull_number, issue_number, product_policy_raw, pr=pr)
-            legacy.content(repository, policy_path, base_sha)
-            changed = legacy.pages(repository, f"pulls/{pull_number}/files")
-            files, diffs = legacy.freeze_files(repository, changed, base_sha, identity["head_sha"])
-            checks = legacy.api(f"/repos/{repository}/commits/{identity['head_sha']}/check-runs?per_page=100")
-            transport = getattr(legacy, "trusted_" + "audit_transport")(identity)
-            metadata, passed = getattr(legacy, "certified_" + "evidence")(
-                identity, checks, Path(tempfile.mkdtemp()), transport
-            )
-            return {
-                "schema_version": 1, "identity": {
-                    **identity,
-                    "merge_preview_sha": metadata["merge_preview_reconciliation"]["certified_sha"],
-                },
-                "requirements": legacy.requirements(repository, issue),
-                **metadata, "allowed_assurance": session.ASSURANCE,
-                "sources": files, "diffs": diffs, "passed_tests": sorted(passed),
-                "canonical_issue": {key: issue[key] for key in ("number", "title", "body")},
-                "disposition": "RAW_INPUT_ONLY_NOT_REVIEW_APPROVAL",
-            }
         if repository != self.policy["repository"]:
             raise Blocked("evidence repository differs from administrative policy")
         return self.collector.collect(
@@ -947,8 +1022,6 @@ class TrustedRuntime:
         return identity, issue
 
     def recheck_inputs(self, packet: dict[str, Any], workflow_change: object = None) -> None:
-        if not hasattr(self, "collector"):
-            return
         del workflow_change
         self.collector.revalidate(packet)
 
@@ -1003,6 +1076,7 @@ def evaluate_one(
         "external_id": external_id,
     }
     try:
+        require_product_authority_ready()
         packet = runtime.collect(repository, pull_number, issue_number)
         packet_identity = packet.get("identity")
         initial_preview_proof = validate_packet_preview(
@@ -1051,7 +1125,7 @@ def evaluate_one(
         if runtime.session.review_snapshot(latest, repository, pull_number) != snapshot:
             raise Blocked("operator review changed during evaluation")
         final_comments = runtime.verifier.pages(repository, f"issues/{pull_number}/comments")
-        final_selected = runtime.session.latest_review(final_comments, operator_policy, watermark=selected["id"])
+        final_selected = runtime.session.latest_review(final_comments, operator_policy, watermark=watermark)
         if runtime.session.review_snapshot(final_selected, repository, pull_number) != snapshot:
             raise Blocked("a newer review superseded the selected review")
         runtime.recheck_inputs(packet, report.get("workflow_change"))
@@ -1073,11 +1147,13 @@ def evaluate_one(
         final_review = runtime.verifier.api(f"/repos/{repository}/issues/comments/{selected['id']}")
         if runtime.session.review_snapshot(final_review, repository, pull_number) != snapshot:
             raise Blocked("operator review changed before check publication")
-        runtime.session.latest_review(
+        final_selected = runtime.session.latest_review(
             runtime.verifier.pages(repository, f"issues/{pull_number}/comments"),
             operator_policy,
-            watermark=selected["id"],
+            watermark=watermark,
         )
+        if runtime.session.review_snapshot(final_selected, repository, pull_number) != snapshot:
+            raise Blocked("a newer review superseded the selected review")
     except (Blocked, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, Blocked) else f"trusted verifier rejected input ({type(exc).__name__})"
         receipt["block_reason"] = reason[:300]
@@ -1320,6 +1396,8 @@ def main() -> int:
             active = activation_allowed(
                 policy, os.environ.get("AUTHORITY_ENABLED", ""), configured_app_id
             )
+            if active:
+                require_product_authority_ready()
             output_path = os.environ.get("GITHUB_OUTPUT")
             if output_path:
                 with Path(output_path).open("a", encoding="utf-8") as output:
@@ -1369,6 +1447,7 @@ def main() -> int:
             policy, os.environ.get("AUTHORITY_ENABLED", ""), configured_app_id
         ):
             raise Blocked("controller is inactive; no approval check was emitted")
+        require_product_authority_ready()
         app_id = policy["app_id"]
         if not SHA_RE.fullmatch(args.workflow_sha):
             raise Blocked("workflow source SHA is missing")

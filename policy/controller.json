@@ -9,7 +9,7 @@
   "operator_policy_path": "policy/session-review-policy.json",
   "operator_policy_sha256": "0cb91d889b63b7164f60b3e1dfdfb6116f27a3ff26d6b274a59e9dddeb6e73db",
   "evidence_policy_path": "policy/evidence-policy.json",
-  "evidence_policy_sha256": "0014e318d037a4563f74edba1f94a9b14ed82b4b63a6d37c8f9c280f7783638f",
+  "evidence_policy_sha256": "9129d2ec30f8099057efb2f80d56864ec2aecf4543efcb513853be7ad05b6bc2",
   "reconciliation": {
     "schedule": "17 */6 * * *",
     "maximum_open_pull_requests": 20,

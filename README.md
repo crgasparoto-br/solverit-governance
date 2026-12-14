@@ -1,9 +1,8 @@
 # SolverIT governance controller
 
-This repository contains an inactive prototype for a GitHub App check that
-would approve a SolverIT pull request only after the exact candidate and its
-operator-attested review have been revalidated. It does not merge pull
-requests, run candidate code, or accept a check based on its name alone.
+This repository contains an inactive prototype for a GitHub App check.
+Product approval and candidate execution are explicitly blocked until the
+missing security boundaries below are implemented and verified.
 
 ## Current status
 
@@ -22,45 +21,28 @@ rule.
   `workflow_dispatch` or a bounded scheduled reconciliation.
 - The target pull request is read as GitHub API data. The controller does not
   check out, import, build, or execute its head.
-- Review and evidence policy are versioned here. `policy/evidence-policy.json`
-  fixes the required checks, source limits, candidate command and isolation
-  contract. Collection authenticates the PR, issue, base, HEAD, preview,
-  trees and file inventory through the API; it never imports product
-  validators or reads authority policy from the product base.
-- Candidate execution, when enabled for a collection job, is physically
-  separate from the authorization job and has no approval credentials,
-  network access or write permissions. The authorizer revalidates the
-  packet's exact identity, policy digest, run and attempt before publishing.
-- When installed and explicitly enabled, the dedicated GitHub App will emit
-  `SolverIT Independent Approval (exact SHA)`. Its token is short-lived and
-  scoped to the target repository. Secrets belong only to the
-  `approval-authority` environment, whose deployment ref is restricted to
-  `main`.
-- `policy/controller.json` is intentionally inactive. Missing App setup,
-  permissions, policy agreement, evidence, or live identity fails closed.
+- The administrative policy fixes the intended test command and source-byte
+  limit. The target reader checks the preview commit's ordered parents and
+  tree, and verifies changed blob bytes against Git object IDs. This is not
+  a complete evidence collector or a review of the product.
+- The prior candidate job did not isolate network, filesystem or processes
+  and did not transfer authenticated evidence to the authorizer. It is now
+  blocked instead of executing candidate code. The product approval preflight
+  and execution path are also blocked, even if activation settings are changed.
+- A production-ready implementation still requires isolated execution, a
+  minimal authenticated artifact bound to the workflow run and attempt,
+  substantive review validation, and durable decision storage.
+- `policy/controller.json` remains disabled, with no App ID configured.
 
 ## Reconciliation and revocation
 
-The schedule is a bounded recovery mechanism, not the sole freshness control.
-An authorized operator must dispatch an exact-PR reconciliation after
-publishing or revoking a review and immediately before any integration
-decision. The controller re-reads review history, evidence, base, HEAD,
-preview and tree before publishing. Without a webhook, revocation cannot be
-observed instantaneously; the ruleset must remain unmigrated unless the
-operational procedure and race limitations have been independently accepted.
-Decisions are durable and explicitly revocable. A failure in identification,
-collection, revalidation, policy, evidence, controller execution or authority
-availability makes the decision unusable. If the GitHub API is unavailable,
-the controller may be unable to revoke an already visible check immediately;
-the integration barrier must therefore revalidate the durable decision and
-exact identity instead of trusting a green historical check.
-
-Reconciliation is serialized, caps the number of open pull requests, and
-never repeats an uncertain Check API write blindly. The App check is attached
-to the candidate HEAD; its external ID commits to the initial target identity,
-controller policy/version, and workflow run. The terminal receipt separately
-binds the reviewed identity, authenticated merge-preview reconciliation,
-operator comment, and evidence digest.
+The local `DecisionStore` is a prototype file and is neither connected to
+authorization nor durable across GitHub-hosted runners. It does not revoke
+old checks. The workflow's concurrency group does not exclude other GitHub
+merge paths. No mandatory integration barrier is implemented or enforced.
+If the GitHub API is unavailable, an already visible check may remain green
+and cannot necessarily be revoked. Keep the product ruleset unchanged and
+do not use this prototype as an integration authority.
 
 ## Controller updates
 

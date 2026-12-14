@@ -50,54 +50,21 @@ jobs:
       inputs.pull_number != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
-      pull-requests: read
-      issues: read
+    permissions: {}
     steps:
-      - name: Checkout administrative collector
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - name: Resolve exact candidate HEAD
-        id: target
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PULL_NUMBER: ${{ inputs.pull_number }}
+      - name: Block unsafe collection
         run: |
-          set -eu
-          sha="$(gh api "repos/crgasparoto-br/solverskills/pulls/${PULL_NUMBER}" --jq '.head.sha')"
-          test "${#sha}" -eq 40
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - name: Checkout exact candidate without authority credentials
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: crgasparoto-br/solverskills
-          ref: ${{ steps.target.outputs.sha }}
-          path: candidate
-          persist-credentials: false
-      - name: Execute fixed candidate checks in isolated job
-        working-directory: candidate
-        env:
-          GITHUB_TOKEN: ""
-          GH_TOKEN: ""
-        run: python3 -m unittest discover -s tests -v
-      - name: Publish non-authoritative candidate evidence
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
-        with:
-          name: candidate-evidence-${{ steps.target.outputs.sha }}
-          path: candidate/
-          include-hidden-files: true
-          retention-days: 1
+          echo "::error::Isolated collection and authenticated evidence transfer are not implemented."
+          exit 1
 
   reconcile:
+    needs: collect-candidate-evidence
     if: >-
+      needs.collect-candidate-evidence.result == 'success' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'schedule' ||
-       (github.event_name == 'workflow_dispatch' &&
-        github.actor_id == '255721831' &&
-        inputs.controller_update_pr_number == '0'))
+      github.event_name == 'workflow_dispatch' &&
+      github.actor_id == '255721831' &&
+      inputs.controller_update_pr_number == '0'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
