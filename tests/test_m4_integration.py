@@ -1,5 +1,7 @@
 import copy
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from src.controller import Blocked, CHECK_NAME
 from src.m4_integration import (
@@ -189,6 +191,39 @@ class IntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no current"):
             self.execute()
         self.assertEqual(self.api.merge_sends, 0)
+
+    def test_two_executors_cannot_both_reserve_the_same_decision(self):
+        head, states, _ = self.ledger.read()
+        decision = states[22]["decision"]
+        identity = self.fixture.identity
+        self.base.git.barrier = threading.Barrier(2)
+
+        def try_reserve(nonce):
+            reservation = event("reserve", 22, 50,
+                                decision_operation=decision["operation"],
+                                attempt_nonce=nonce, identity_sha256=decision["identity_sha256"],
+                                base_sha=identity["base_sha"], head_sha=identity["head_sha"],
+                                tree_sha=identity["tree_sha"],
+                                merge_preview_sha=identity["merge_preview_sha"],
+                                executor_actor_id=self.api.actor_id)
+            try:
+                self.ledger.append(reservation, require_new=True, expected_head=head)
+                return "reserved"
+            except Blocked:
+                return "blocked"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(try_reserve, ["1" * 32, "2" * 32]))
+        self.assertCountEqual(outcomes, ["reserved", "blocked"])
+        self.assertEqual(self.state()["integration"]["state"], "reserved")
+        self.assertEqual(self.api.merge_sends, 0)
+
+    def test_protection_change_after_successful_check_blocks_send(self):
+        self.api.after_success_check = lambda: self.api.exclusive.update(enforcement="disabled")
+        self.assertEqual(self.execute()["state"], "BLOCKED_BEFORE_SEND")
+        self.assertEqual(self.api.merge_sends, 0)
+        self.assertEqual(self.state()["integration"]["state"], "aborted_before_send")
+        self.assertEqual(self.api.checks[-1]["conclusion"], "failure")
 
     def test_inactive_default_never_calls_external_api(self):
         self.policy = load_integration()
