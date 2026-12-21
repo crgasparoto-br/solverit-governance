@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -535,7 +536,9 @@ class ControllerPolicyTests(unittest.TestCase):
     def test_workflow_has_no_candidate_trigger_or_candidate_checkout(self):
         workflow = (ROOT / ".github/workflows/approval-authority.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", workflow)
-        self.assertIn("schedule:", workflow)
+        trigger_block = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        triggers = re.findall(r"^  ([a-z][a-z0-9_]*):", trigger_block, re.MULTILINE)
+        self.assertEqual(triggers, ["workflow_dispatch"])
         self.assertNotIn("\n  pull_request:", workflow)
         self.assertIn("refs/heads/main", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
