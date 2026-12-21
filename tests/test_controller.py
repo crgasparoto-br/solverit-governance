@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -535,7 +536,27 @@ class ControllerPolicyTests(unittest.TestCase):
     def test_workflow_has_no_candidate_trigger_or_candidate_checkout(self):
         workflow = (ROOT / ".github/workflows/approval-authority.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", workflow)
-        self.assertIn("schedule:", workflow)
+        def manual_only(source):
+            # Deliberately accept the canonical block only; do not silently
+            # skip noncanonical keys such as quoted or spaced event names.
+            if len(re.findall(r"""^(?:on|'on'|"on")[ \t]*:""", source, re.MULTILINE)) != 1:
+                return False
+            _, delimiter, tail = source.partition("\non:\n")
+            if not delimiter:
+                return False
+            block = re.split(r"^[^\s#]", tail, maxsplit=1, flags=re.MULTILINE)[0]
+            entries = [
+                line.strip() for line in block.splitlines()
+                if line.startswith("  ") and not line.startswith("   ")
+                and line.strip() and not line.lstrip().startswith("#")
+            ]
+            return entries == ["workflow_dispatch:"]
+
+        self.assertTrue(manual_only(workflow))
+        for header in ("schedule:", '"schedule":', "schedule :", "pull_request:"):
+            with self.subTest(unexpected_trigger=header):
+                fixture = workflow.replace("\non:\n", f"\non:\n  {header}\n", 1)
+                self.assertFalse(manual_only(fixture))
         self.assertNotIn("\n  pull_request:", workflow)
         self.assertIn("refs/heads/main", workflow)
         self.assertIn("cancel-in-progress: false", workflow)

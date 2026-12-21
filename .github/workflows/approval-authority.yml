@@ -36,8 +36,6 @@ on:
         description: "Explicitly authorize the exact reviewed controller update"
         default: false
         type: boolean
-  schedule:
-    - cron: "17 */6 * * *"
 
 permissions:
   contents: read
